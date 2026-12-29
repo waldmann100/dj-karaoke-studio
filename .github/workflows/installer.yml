@@ -5,6 +5,7 @@ on:
   push: {tags: ["v*"], branches: [installer-test]}
   workflow_dispatch:
 permissions: {contents: read}
+concurrency: {group: "${{ github.ref }}", cancel-in-progress: true}
 jobs:
   mac:
     runs-on: macos-15
@@ -82,5 +83,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: {merge-multiple: true, path: fertig}
-      - run: gh release create "$GITHUB_REF_NAME" $(find fertig -name '*.pkg' -o -name '*.exe') --title "DJ Karaoke Studio ${GITHUB_REF_NAME#v}" --generate-notes
+      - run: |
+          find fertig -name '*.pkg' -o -name '*.exe' > liste
+          # Veröffentlichung von Hand angelegt: Dateien anhängen, sonst neu anlegen
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "DJ Karaoke Studio ${GITHUB_REF_NAME#v}" --generate-notes
+          xargs -d '\n' gh release upload "$GITHUB_REF_NAME" --clobber < liste
         env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}
