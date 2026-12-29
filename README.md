@@ -57,6 +57,8 @@ Verschieb oder benenne den Ordner nicht um. Zum Entfernen löschst du ihn, siche
 | Zeilen verbinden | Rücktaste am Zeilenanfang |
 | Zeit ändern | Wort in der Zeitleiste ziehen, am Rand ziehen ändert die Länge |
 | Zeiten einklopfen | bei jedem Wort die Leertaste drücken, Esc beendet |
+| Tonspur umschalten | **Original**, **Gesang** oder **Instrumental** anklicken, oder Taste O, G, I |
+| Tonspuren im Finder zeigen | **Ordner öffnen** |
 | Mit Original vergleichen | Originaltext einfügen und Abweichungen einzeln übernehmen |
 
 Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tempozahl am Anfang („120 …“) stört nicht.

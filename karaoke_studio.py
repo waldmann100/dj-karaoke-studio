@@ -232,7 +232,7 @@ def work(a):
     print("SONG " + base.name, flush=True)
 
 
-VERSION = "2.5"
+VERSION = "2.6"
 REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
 LOG = collections.deque(maxlen=200)
 
@@ -377,12 +377,13 @@ class Jobs:
 
 
 # ---------- Songs ----------
-SUFFIXES = (".json", ".lrc", ".csv", ".txt", " (Gesang).wav", " (Instrumental).wav", " (Original).txt")
+SUFFIXES = (".json", ".lrc", ".csv", ".txt", " (Gesang).wav", " (Instrumental).wav", " (Original).txt", " (Original).wav")
 
 
 class Library:
     def __init__(self, folder):
         self.folder, self.cache, self.lock = folder, {}, threading.RLock()
+        self.mixing = threading.Lock()
         self.settings = folder / "anzeige-einstellungen.cfg"
 
     def path(self, sid, suffix):
@@ -435,6 +436,25 @@ class Library:
             for s in SUFFIXES:
                 if self.path(sid, s).exists():
                     shutil.move(self.path(sid, s), trash / f"{sid}{s}")
+
+    def original(self, sid):
+        """Original als WAV, beim ersten Mal aus Gesang und Instrumental zusammengesetzt."""
+        import numpy as np
+        out = self.path(sid, " (Original).wav")
+        parts = [self.path(sid, " (Gesang).wav"), self.path(sid, " (Instrumental).wav")]
+        with self.mixing:
+            if out.is_file() or not all(p.is_file() for p in parts):
+                return out
+            tmp = self.path(sid, " (Original).neu")
+            with wave.open(str(parts[0])) as a, wave.open(str(parts[1])) as b, wave.open(str(tmp), "wb") as w:
+                if a.getparams()[:4] != b.getparams()[:4] or a.getsampwidth() != 2:
+                    raise ValueError("Gesang und Instrumental passen nicht zusammen.")
+                w.setparams(a.getparams())
+                while x := a.readframes(1 << 18):
+                    mix = np.frombuffer(x, np.int16).astype(np.int32) + np.frombuffer(b.readframes(1 << 18), np.int16)
+                    w.writeframes(mix.clip(-32768, 32767).astype(np.int16).tobytes())
+            tmp.replace(out)
+            return out
 
     def peaks(self, sid):
         """100 Pegelwerte pro Sekunde (0-255) aus der Gesangsspur."""
@@ -580,7 +600,10 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
             if url.path in ("/audio", "/peaks") and lib.get(q.get("id")):
                 if url.path == "/peaks":
                     return self.reply(lib.peaks(q["id"]))
-                p = lib.path(q["id"], " (Instrumental).wav" if q.get("spur") == "musik" else " (Gesang).wav")
+                if q.get("spur") == "original":
+                    p = lib.original(q["id"])
+                else:
+                    p = lib.path(q["id"], " (Instrumental).wav" if q.get("spur") == "musik" else " (Gesang).wav")
                 if p.is_file():
                     return self.send_file(p)
             self.reply(b"", code=404)
@@ -685,6 +708,13 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                 ui.open_display()
             elif url.path == "/fullscreen":
                 ui.fullscreen()
+            elif url.path == "/folder":
+                if not lib.get(d["id"]):
+                    return self.fail("Diesen Song gibt es nicht mehr.")
+                if sys.platform != "darwin":
+                    return self.fail(f"Die Tonspuren liegen hier: {lib.folder}")
+                p = lib.path(d["id"], " (Gesang).wav")
+                subprocess.run(["open", "-R", str(p)] if p.exists() else ["open", str(lib.folder)], timeout=10)
             elif url.path == "/web":
                 webbrowser.open("https://www.google.com/search?" + urlencode({"q": str(d["q"])[:300]}))
             elif url.path == "/clipboard":
@@ -1500,8 +1530,11 @@ main{display:flex;flex-direction:column;min-height:0;min-width:0}
 .w b{font-weight:inherit;position:absolute;left:0;top:0;color:var(--hot);white-space:pre;clip-path:inset(-20% 100% -20% 0)}
 #wave{display:block;width:100%;height:150px;background:#0b0e12;touch-action:none;border-block:1px solid var(--line)}
 #bar{display:flex;gap:8px;align-items:center;padding:10px 20px;flex-wrap:wrap}
+#track{display:flex}#track button{border-radius:0;margin-left:-1px}
+#track button:first-child{border-radius:6px 0 0 6px;margin-left:0}#track button:last-child{border-radius:0 6px 6px 0}
+#track button[aria-pressed=true]{background:#5a4a16;border-color:var(--hot);position:relative}
 #time{font-variant-numeric:tabular-nums;min-width:112px}
-#bar .gap{flex:1}
+#bar .gap{flex-basis:100%;height:0}
 #tapinfo{background:#2a2617;border-block:1px solid #6b5a1e;padding:8px 20px}
 #lines{flex:1;overflow:auto;padding:4px 20px 20px;list-style:none;border-top:1px solid var(--line)}
 #lines li{display:grid;grid-template-columns:36px 62px minmax(0,1fr) auto;gap:8px;align-items:center;padding:3px 6px;border-radius:6px}
@@ -1573,7 +1606,8 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
     <canvas id="wave" aria-label="Zeitleiste mit Wörtern"></canvas>
     <div id="bar">
       <button id="play" class="main">Abspielen</button><span id="time"></span>
-      <select id="track" aria-label="Tonspur"><option value="gesang">Gesang</option><option value="musik">Instrumental</option></select>
+      <span id="track" role="group" aria-label="Tonspur"><button data-t="original" aria-pressed="false">Original</button><button data-t="gesang" aria-pressed="true">Gesang</button><button data-t="musik" aria-pressed="false">Instrumental</button></span>
+      <button id="folder" title="Zeigt die Tonspuren dieses Songs im Finder">Ordner öffnen</button>
       <select id="speed" aria-label="Tempo"><option value="1">100 %</option><option value=".75">75 %</option><option value=".5">50 %</option></select>
       <select id="zoom" aria-label="Zoom"><option value="4">4 Sekunden</option><option value="8" selected>8 Sekunden</option><option value="16">16 Sekunden</option><option value="40">40 Sekunden</option></select>
       <span class="gap"></span>
@@ -1604,6 +1638,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <dt>Rücktaste</dt><dd>Am Zeilenanfang: verbindet mit der Zeile davor.</dd>
   <dt>Zeitleiste</dt><dd>Wort ziehen verschiebt es, am Rand ziehen ändert Anfang oder Ende. Klick in die Wellenform springt dorthin, Scrollen blättert.</dd>
   <dt>Leertaste</dt><dd>Abspielen und Pause (wenn kein Textfeld aktiv ist).</dd>
+  <dt>O, G, I</dt><dd>Schaltet auch während der Wiedergabe zwischen Original, Gesang und Instrumental um.</dd>
   <dt>Einklopfen</dt><dd>Startet 2 Sekunden vor der markierten Zeile. Tempo 75 % macht es leichter.</dd>
   <dt>Vergleichen</dt><dd>Originaltext einfügen: Du siehst Zeile für Zeile, was abweicht, und übernimmst nur, was stimmt.</dd>
   <dt>Neu berechnen</dt><dd>Passt alle Zeiten automatisch an deinen korrigierten Text an. Zeiten von Hand gehen dabei verloren, „Rückgängig“ holt sie zurück.</dd>
@@ -1659,10 +1694,24 @@ async function openSong(id, keepUndo) {
   }
   render(); listSongs(); lockUI();
 }
-function setTrack(t) {
-  const playing = !audio.paused;
-  audio.src = `/audio?id=${encodeURIComponent(cur.id)}&spur=${$("track").value}`;
-  audio.onloadedmetadata = () => { audio.currentTime = t; audio.playbackRate = +$("speed").value; if (playing) audio.play(); };
+let track = "gesang", pending = null;
+function setTrack(t, play = false) {
+  // pending merkt sich Stelle und Wiedergabe, auch wenn schnell hintereinander umgeschaltet wird
+  const p = pending = {t, play};
+  audio.src = `/audio?id=${encodeURIComponent(cur.id)}&spur=${track}`;
+  audio.onloadedmetadata = () => {
+    if (pending !== p) return;
+    pending = null; audio.currentTime = p.t; audio.playbackRate = +$("speed").value; if (p.play) audio.play();
+  };
+  audio.onerror = () => {
+    if (pending !== p) return;
+    pending = null; oops(new Error("Diese Tonspur fehlt im Ordner des Songs."));
+  };
+}
+function chooseTrack(t) {
+  if (t === track) return;
+  track = t; $("track").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === t));
+  if (cur) setTrack(pending ? pending.t : audio.currentTime, pending ? pending.play : !audio.paused);
 }
 
 // ---------- Ändern und Speichern ----------
@@ -1828,7 +1877,7 @@ function draw() {
   cx.fillStyle = "#aab3bf";
   for (let t = Math.ceil(start / st) * st; t < start + span(); t += st) { cx.fillRect(X(t), 84, 1, 6); cx.fillText(fmt(t), X(t) + 4, 82); }
   cx.font = "14px Avenir Next,Helvetica Neue,Arial"; cx.textBaseline = "middle";
-  const now = audio.currentTime;
+  const now = pending ? pending.t : audio.currentTime;
   cur.lines.forEach((l, li) => l.forEach((w, wi) => {
     const a = X(w.s), b = X(w.e); if (b < 0 || a > W) return;
     const nextTap = tap && tap.l === li && tap.w === wi, on = now >= w.s && now < w.e;
@@ -1881,7 +1930,8 @@ cv.addEventListener("wheel", e => { if (!cur) return; e.preventDefault(); start 
 // ---------- Abspielen, Einklopfen ----------
 const toggle = () => audio.paused ? audio.play() : audio.pause();
 $("play").onclick = () => { toggle(); $("play").blur(); };
-$("track").onchange = () => { setTrack(audio.currentTime); $("track").blur(); };
+$("track").querySelectorAll("button").forEach(b => { b.onclick = () => { b.blur(); chooseTrack(b.dataset.t); }; });
+$("folder").onclick = () => { $("folder").blur(); post("/folder", {id: cur.id}).catch(oops); };
 $("speed").onchange = () => { audio.playbackRate = +$("speed").value; $("speed").blur(); };
 $("zoom").onchange = () => { start = clampStart(audio.currentTime - span() * 0.3); $("zoom").blur(); };
 audio.onplay = audio.onpause = () => { $("play").textContent = audio.paused ? "Abspielen" : "Pause"; };
@@ -1913,12 +1963,14 @@ addEventListener("keydown", e => {
     if (field && e.target.closest("#lines") && e.target.value !== text(cur.lines[sel] || [])) return;
     if (busy()) return;
     e.preventDefault(); e.shiftKey ? step(redo, undo) : step(undo, redo);
+  } else if (/^[ogi]$/i.test(e.key) && !field && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault(); chooseTrack({o: "original", g: "gesang", i: "musik"}[e.key.toLowerCase()]);
   } else if (e.code === "Space" && !field && e.target.tagName !== "BUTTON") { e.preventDefault(); toggle(); }
 });
 function frame() {
   requestAnimationFrame(frame);
   if (!cur) return;
-  const t = audio.currentTime;
+  const t = pending ? pending.t : audio.currentTime;
   if (!audio.paused && !drag) { if (t < start || t > start + span() * 0.75) start = clampStart(t - span() * 0.25); }
   draw();
   const s = `${fmt(t)} / ${fmt(cur.duration)}`; if (s !== prevTime) $("time").textContent = prevTime = s;
