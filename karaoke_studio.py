@@ -109,6 +109,8 @@ def lead_voice(vocals):
                                         else "roformer-model-melband-roformer-karaoke-by-becruily", folder)
     with open(conf, encoding="utf-8") as f:
         config = ConfigDict(yaml.load(f, Loader=SafeLoaderWithTuple))
+    # weniger Überlappung: viermal so schnell, für die Texterkennung ohne hörbaren Nachteil
+    config.inference.num_overlap = min(2, config.inference.num_overlap)
     model = get_model_from_config("mel_band_roformer", config)
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
     model.eval()
@@ -805,6 +807,9 @@ class Jobs:
                         job.update(message=stage, percent=None)
                     elif s.startswith("SONG "):
                         job["song"] = s[5:]
+                    elif m := re.search(r"(?:time remaining|for this track): (\d+)", s):
+                        left = int(m[1])
+                        job.update(message=f"{stage}, noch etwa {left // 60 + 1} min" if left > 90 else stage, percent=None)
                     elif m := re.search(r"(\d+)%\|", s):
                         load = "B/s" in s
                         job.update(message="Lade Modell (nur beim ersten Mal)" if load else stage,
@@ -1035,7 +1040,7 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
             if url.path == "/ping":
                 return self.reply({"app": "karaoke-studio"})
             if url.path == "/status":
-                return self.reply({"version": VERSION, "uptime": int(time.monotonic() - started),
+                return self.reply({"version": VERSION, "window": ui.loaded, "uptime": int(time.monotonic() - started),
                                    "songs": len(lib.songs()), "folder": str(lib.folder),
                                    "free": round(shutil.disk_usage(lib.folder).free / 1e9),
                                    "updates": bool(REPO) and installed_app() is not None,
@@ -1475,6 +1480,7 @@ class Ui:
     """Eigenes Programmfenster. Ohne Fenster (active = False) läuft alles im Browser."""
     active = False
     window = display = awake = None
+    loaded = False      # Seite wird im eigenen Fenster wirklich angezeigt
     closing_since = 0.0
 
     def __init__(self):
@@ -1497,9 +1503,13 @@ class Ui:
         self.window = webview.create_window("DJ Karaoke Studio", url, width=1360, height=860, min_size=(900, 600),
                                             background_color="#0f1216", text_select=True)
         self.window.events.closing += self.on_closing
+        self.window.events.loaded += self.on_loaded
         self.window.events.closed += self.quit
         webview.start(icon=str(icon) if icon.is_file() else None)
         self.done.set()
+
+    def on_loaded(self):
+        self.loaded = True
 
     def on_closing(self):
         # Erst die Seite speichern und nachfragen lassen. Ein zweiter Klick schließt sofort.

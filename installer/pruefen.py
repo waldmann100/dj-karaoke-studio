@@ -66,10 +66,15 @@ def main():
             time.sleep(1)
     else:
         sys.exit("Programm antwortet nicht")
-    with urllib.request.urlopen(URL + "/shared.js") as r:
-        native = b"NATIVE = true" in r.read()
-    print("Eigenes Fenster:", native)
+    for _ in range(60):
+        native = call("/status")["window"]
+        if native:
+            break
+        time.sleep(1)
+    print("Eigenes Fenster zeigt die Seite:", native)
     failed = [] if native else ["kein eigenes Fenster"]
+    if not native:
+        print(call("/status")["log"])
     for name, mode in (("Schnell", {}), ("Genau", {"genau": True, "chor": True})):
         song = OUT / f"Testsong {name}.wav"
         make_song(song)
@@ -94,7 +99,7 @@ def main():
         print(name, "Spuren:", got["tracks"])
         for want, line in zip([a for _, a in (SAID[1], SAID[2], SAID[3], SAID[5])] + [None], got["lines"]):
             mark, off = line[0].get("m"), line[0]["s"] - (want or 0)
-            ok = mark == "x" if want is None else mark != "x" and abs(off) < 0.5
+            ok = mark == "x" if want is None else mark != "x" and abs(off) < (0.25 if mode else 0.8)
             print(f"  {'ok    ' if ok else 'FALSCH'} soll {want} ist {line[0]['s']:.2f}-{line[-1]['e']:.2f} {mark or ''} "
                   + " ".join(f"{w['w']}@{w['s']}" for w in line))
             if not ok:

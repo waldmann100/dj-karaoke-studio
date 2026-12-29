@@ -11,38 +11,49 @@ Karaoke für DJs: DJ Karaoke Studio erkennt den Text deiner Songs mit einer Zeit
 - Editor für Wörter und Zeiten mit Zeitleiste und „Einklopfen“
 - Vergleich mit dem Originaltext, auch bei Remixen
 - Beamer-Anzeige mit Wort-für-Wort-Einfärbung und eigenem Hintergrundbild
-- Läuft komplett auf deinem Mac, nach der Einrichtung auch offline
+- Läuft komplett auf deinem Rechner, nach der Einrichtung auch offline
 
 ## Voraussetzungen
 
-- Mac mit Apple-Chip (M1 oder neuer)
-- Etwa 10 GB freier Speicher
+- Mac mit Apple-Chip (M1 oder neuer) oder PC mit Windows 10/11 (64 Bit)
+- Etwa 6 GB freier Speicher, mit „Genau“ und Chor-Trennung etwa 15 GB
 - Für die Live-Anzeige: ein Player mit Pro DJ Link (entwickelt für den Pioneer XDJ-1000MK2), ein LAN-Kabel und **[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger)**
 
 Beat Link Trigger ist ein eigenständiges, kostenloses Programm von Deep Symmetry. Es liest Titel und Position vom Player. DJ Karaoke Studio enthält es nicht, du lädst es dort herunter: [Downloads](https://github.com/Deep-Symmetry/beat-link-trigger/releases) · [Handbuch (englisch)](https://blt-guide.deepsymmetry.org/)
 
 ## Installieren
 
-Öffne das Terminal und gib nacheinander ein:
+**[Neueste Version herunterladen](https://github.com/waldmann100/dj-karaoke-studio/releases/latest)**: die Datei mit `Mac.pkg` oder `Windows.exe` am Ende.
 
-```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
+Die Programme sind nicht kostenpflichtig signiert, deshalb erscheint beim ersten Öffnen eine Warnung:
 
-```
-~/.local/bin/uv run https://raw.githubusercontent.com/waldmann100/dj-karaoke-studio/main/karaoke_studio.py --installieren
-```
+- **Mac:** Datei doppelklicken und die Meldung schließen. Dann **Systemeinstellungen → Datenschutz & Sicherheit** öffnen, ganz unten auf **Dennoch öffnen** klicken.
+- **Windows:** Auf **Weitere Informationen** und dann auf **Trotzdem ausführen** klicken.
 
-Alles landet im Ordner `DJ Karaoke Studio` in deinem Benutzerordner:
+Alles landet im Ordner `DJ Karaoke Studio` in deinem Benutzerordner. Ältere Versionen werden übernommen, Songs und Modelle bleiben erhalten.
 
 | Ordner | Inhalt |
 |---|---|
-| DJ Karaoke Studio (App) | zum Starten per Doppelklick |
-| Songs | Texte, Zeiten, Gesang und Instrumental |
+| Songs | Texte, Zeiten und Tonspuren |
 | Modelle | KI-Modelle, werden beim ersten Song geladen |
 | Programm | Programm, Python, Bibliotheken, Protokoll |
 
-Verschieb oder benenne den Ordner nicht um. Zum Entfernen löschst du ihn, sichere vorher `Songs`.
+Auf dem Mac startest du die App in diesem Ordner, unter Windows über das Startmenü oder das Desktop-Symbol.
+
+<details><summary>Mac: Installation über das Terminal</summary>
+
+```
+curl -LsSf https://astral.sh/uv/install.sh | sh
+~/.local/bin/uv run https://raw.githubusercontent.com/waldmann100/dj-karaoke-studio/main/karaoke_studio.py --installieren
+```
+</details>
+
+## Deinstallieren
+
+- **Mac:** im Ordner `DJ Karaoke Studio` die App **DJ Karaoke Studio deinstallieren** öffnen.
+- **Windows:** Einstellungen → Apps → DJ Karaoke Studio → Deinstallieren.
+
+Du wirst gefragt, ob deine Songs erhalten bleiben sollen.
 
 ## Songs vorbereiten
 
@@ -57,8 +68,8 @@ Verschieb oder benenne den Ordner nicht um. Zum Entfernen löschst du ihn, siche
 | Zeilen verbinden | Rücktaste am Zeilenanfang |
 | Zeit ändern | Wort in der Zeitleiste ziehen, am Rand ziehen ändert die Länge |
 | Zeiten einklopfen | bei jedem Wort die Leertaste drücken, Esc beendet |
-| Tonspur umschalten | **Original**, **Gesang** oder **Instrumental** anklicken, oder Taste O, G, I |
-| Tonspuren im Finder zeigen | **Ordner öffnen** |
+| Tonspur umschalten | **Original**, **Gesang** oder **Instrumental** anklicken, oder Taste O, G, I (H und C für Hauptstimme und Chor) |
+| Tonspuren im Finder oder Explorer zeigen | **Ordner öffnen** |
 | Gestrichelte Zeile | Gesang ohne Text: **Einfügen** legt dort eine Zeile an |
 | Durchgestrichene Zeile | steht im Text, wird aber nicht gesungen, erscheint nicht auf dem Beamer |
 | Zeit prüfen | Zeile war nicht sicher zu finden: anhören, bei Bedarf einklopfen |
@@ -66,10 +77,14 @@ Verschieb oder benenne den Ordner nicht um. Zum Entfernen löschst du ihn, siche
 
 Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tempozahl am Anfang („120 …“) stört nicht.
 
+### Schnell oder Genau?
+
+**Genau** nutzt ein größeres Sprachmodell, trennt Gesang und Musik sauberer und setzt Wortanfänge nach den gesungenen Lauten (Deutsch, Englisch, Französisch, Spanisch, Italienisch). Das dauert mehrfach so lange und lädt einmalig etwa 5 GB. Mit **Hauptstimme vom Chor trennen** bekommst du zusätzlich zwei eigene Tonspuren. Ohne schnelle Grafikkarte dauert das sehr lange. Vorhandene Songs rechnest du über **Zeiten neu berechnen** um.
+
 ## Live mit dem Player
 
 1. Analysiere die Tracks in rekordbox und exportiere sie auf den USB-Stick.
-2. Verbinde Player und Mac per LAN-Kabel, bei mehreren Playern über einen Switch.
+2. Verbinde Player und Rechner per LAN-Kabel, bei mehreren Playern über einen Switch.
 3. **Beende rekordbox**, sonst stören sich die Programme.
 4. Starte Beat Link Trigger und wähle **Network → OBS Overlay Web Server**. Lass den Port auf 17081 und setz das Häkchen bei **Run**.
 5. Klick in DJ Karaoke Studio auf **Anzeige für Beamer öffnen**, zieh das Fenster auf den Beamer und drück **F**.
@@ -84,7 +99,7 @@ Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tem
 
 ## Aktualisieren
 
-Klick unten links auf den Statuspunkt und dann auf **Nach Updates suchen**. Songs und Texte bleiben erhalten. Oder führ den Installationsbefehl noch einmal aus.
+Klick unten links auf den Statuspunkt und dann auf **Nach Updates suchen**. Songs und Texte bleiben erhalten. Oder installiere die neue Version einfach darüber.
 
 ## Wenn etwas nicht klappt
 
@@ -100,7 +115,7 @@ Dieses Projekt enthält keine Songs und keine Songtexte. Für öffentliche Auff�
 
 ## Verwendete Projekte
 
-[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger) (separat zu installieren) · [Whisper](https://github.com/openai/whisper) · [stable-ts](https://github.com/jianfch/stable-ts) · [Demucs](https://github.com/facebookresearch/demucs) · [pywebview](https://github.com/r0x0r/pywebview) · [uv](https://github.com/astral-sh/uv)
+[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger) (separat zu installieren) · [Whisper](https://github.com/openai/whisper) · [stable-ts](https://github.com/jianfch/stable-ts) · [Demucs](https://github.com/facebookresearch/demucs) · [Wav2Vec2-Modelle](https://huggingface.co/jonatasgrosman) · [melband-roformer-infer](https://pypi.org/project/melband-roformer-infer/) · [pywebview](https://github.com/r0x0r/pywebview) · [uv](https://github.com/astral-sh/uv)
 
 DJ Karaoke Studio ist ein unabhängiges Projekt und steht in keiner Verbindung zu Pioneer DJ / AlphaTheta oder Deep Symmetry.
 

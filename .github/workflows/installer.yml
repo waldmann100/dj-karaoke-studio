@@ -21,9 +21,19 @@ jobs:
           H="$HOME/DJ Karaoke Studio"; open "$H/DJ Karaoke Studio.app"; sleep 25
           mkdir -p bilder; screencapture -x bilder/mac.png || true
           "$H/Programm/python/bin/python3" installer/pruefen.py "$H" probe
+      - name: Deinstallieren
+        run: |
+          H="$HOME/DJ Karaoke Studio"
+          # echter Deinstaller, nur die Rückfragen sind vorab beantwortet
+          sed -e 's/set antwort to button returned of (display dialog .*/set antwort to "Songs behalten"/' -e '/^\t*display dialog/d' -e '/^\t\tdisplay dialog/d' \
+            installer/mac/deinstallieren.applescript > ohne_fragen.applescript
+          cp "$H/Programm/protokoll.txt" protokoll.txt
+          osacompile -o "$H/DJ Karaoke Studio deinstallieren.app" ohne_fragen.applescript
+          open -W "$H/DJ Karaoke Studio deinstallieren.app"; sleep 2; ls -a "$H"
+          test ! -e "$H/Programm" && test ! -e "$H/Modelle" && ls "$H"/Songs/*.json
       - name: Protokoll
         if: always()
-        run: tail -100 "$HOME/DJ Karaoke Studio/Programm/protokoll.txt" || true
+        run: tail -100 "$HOME/DJ Karaoke Studio/Programm/protokoll.txt" protokoll.txt || true
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: mac, path: "fertig/*.pkg\nbilder"}

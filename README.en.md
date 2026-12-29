@@ -11,40 +11,51 @@ Karaoke for DJs: DJ Karaoke Studio transcribes your songs with a timestamp for e
 - Editor for words and timing, with a timeline and tap-to-time
 - Comparison with the original lyrics, including for remixes
 - Projector display with word-by-word highlighting and your own background image
-- Runs entirely on your Mac, and offline once set up
+- Runs entirely on your computer, and offline once set up
 
 The app's interface is in German. This guide gives the German labels with their meaning.
 
 ## Requirements
 
-- Mac with Apple silicon (M1 or later)
-- About 10 GB of free disk space
+- Mac with Apple silicon (M1 or later) or PC with Windows 10/11 (64-bit)
+- About 6 GB of free disk space, or about 15 GB with "Genau" and choir separation
 - For the live display: a player with Pro DJ Link (developed for the Pioneer XDJ-1000MK2), a network cable and **[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger)**
 
 Beat Link Trigger is a separate, free program by Deep Symmetry. It reads the title and position from the player. It is not included in DJ Karaoke Studio, so download it there: [Downloads](https://github.com/Deep-Symmetry/beat-link-trigger/releases) · [User guide](https://blt-guide.deepsymmetry.org/)
 
 ## Install
 
-Open Terminal and run these commands one after the other:
+**[Download the latest version](https://github.com/waldmann100/dj-karaoke-studio/releases/latest)**: the file ending in `Mac.pkg` or `Windows.exe`.
 
-```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
+The installers are not signed with a paid certificate, so you will see a warning the first time:
 
-```
-~/.local/bin/uv run https://raw.githubusercontent.com/waldmann100/dj-karaoke-studio/main/karaoke_studio.py --installieren
-```
+- **Mac:** double-click the file and close the message. Then open **System Settings → Privacy & Security** and click **Open Anyway** at the bottom.
+- **Windows:** click **More info**, then **Run anyway**.
 
-Everything goes into the `DJ Karaoke Studio` folder in your home folder:
+Everything goes into the `DJ Karaoke Studio` folder in your home folder. Older versions are taken over, and your songs and models are kept.
 
 | Folder | Contents |
 |---|---|
-| DJ Karaoke Studio (app) | double-click to start |
-| Songs | lyrics, timing, vocals and instrumentals |
+| Songs | lyrics, timing and audio tracks |
 | Modelle | AI models, downloaded with the first song |
 | Programm | program, Python, libraries, log |
 
-Do not move or rename the folder. To uninstall, delete it, but back up `Songs` first.
+On a Mac, start the app in this folder. On Windows, use the Start menu or the desktop icon.
+
+<details><summary>Mac: install from Terminal</summary>
+
+```
+curl -LsSf https://astral.sh/uv/install.sh | sh
+~/.local/bin/uv run https://raw.githubusercontent.com/waldmann100/dj-karaoke-studio/main/karaoke_studio.py --installieren
+```
+</details>
+
+## Uninstall
+
+- **Mac:** open the app **DJ Karaoke Studio deinstallieren** in the `DJ Karaoke Studio` folder.
+- **Windows:** Settings → Apps → DJ Karaoke Studio → Uninstall.
+
+You will be asked whether to keep your songs.
 
 ## Prepare songs
 
@@ -60,8 +71,8 @@ Do not move or rename the folder. To uninstall, delete it, but back up `Songs` f
 | Change timing | drag a word on the timeline, or drag its edge to change its length |
 | Tap the timing (**Zeiten einklopfen**) | press Space on every word, Esc to finish |
 | Recalculate timing (**Zeiten neu berechnen**) | realigns all words to your corrected text |
-| Switch the audio track | click **Original**, **Gesang** (vocals) or **Instrumental**, or press O, G, I |
-| Show the audio files in Finder (**Ordner öffnen**) | opens the song's folder |
+| Switch the audio track | click **Original**, **Gesang** (vocals) or **Instrumental**, or press O, G, I (H and C for lead voice and choir) |
+| Show the audio files in Finder or Explorer (**Ordner öffnen**) | opens the song's folder |
 | Dashed row | singing without lyrics: **Einfügen** (insert) adds a line there |
 | Line struck through | in the lyrics but not sung, so not shown on the projector |
 | **Zeit prüfen** (check timing) | the line could not be located reliably: listen, and tap the timing if needed |
@@ -69,10 +80,14 @@ Do not move or rename the folder. To uninstall, delete it, but back up `Songs` f
 
 The title in DJ Karaoke Studio must match the title in rekordbox. A tempo number at the start ("120 …") is ignored.
 
+### Fast or accurate?
+
+**Genau** (accurate) uses a larger speech model, separates vocals and music more cleanly, and places word starts by the sounds actually sung (German, English, French, Spanish, Italian). It takes several times as long and downloads about 5 GB once. **Hauptstimme vom Chor trennen** (separate lead voice from choir) adds two more audio tracks. Without a fast graphics card this takes very long. Convert existing songs with **Zeiten neu berechnen**.
+
 ## Live with the player
 
 1. Analyze your tracks in rekordbox and export them to the USB stick.
-2. Connect the player and the Mac with a network cable, or through a switch if you use several players.
+2. Connect the player and the computer with a network cable, or through a switch if you use several players.
 3. **Quit rekordbox**, because the two programs interfere with each other.
 4. Start Beat Link Trigger and choose **Network → OBS Overlay Web Server**. Leave the port at 17081 and tick **Run**.
 5. In DJ Karaoke Studio, click **Anzeige für Beamer öffnen** (open projector display), drag the window to the projector and press **F**.
@@ -87,7 +102,7 @@ The title in DJ Karaoke Studio must match the title in rekordbox. A tempo number
 
 ## Update
 
-Click the status dot at the bottom left, then **Nach Updates suchen** (check for updates). Your songs and lyrics are kept. You can also run the install command again.
+Click the status dot at the bottom left, then **Nach Updates suchen** (check for updates). Your songs and lyrics are kept. You can also install the new version over the old one.
 
 ## Troubleshooting
 
@@ -103,7 +118,7 @@ This project contains no songs and no lyrics. Public performances and displaying
 
 ## Projects used
 
-[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger) (installed separately) · [Whisper](https://github.com/openai/whisper) · [stable-ts](https://github.com/jianfch/stable-ts) · [Demucs](https://github.com/facebookresearch/demucs) · [pywebview](https://github.com/r0x0r/pywebview) · [uv](https://github.com/astral-sh/uv)
+[Beat Link Trigger](https://github.com/Deep-Symmetry/beat-link-trigger) (installed separately) · [Whisper](https://github.com/openai/whisper) · [stable-ts](https://github.com/jianfch/stable-ts) · [Demucs](https://github.com/facebookresearch/demucs) · [Wav2Vec2 models](https://huggingface.co/jonatasgrosman) · [melband-roformer-infer](https://pypi.org/project/melband-roformer-infer/) · [pywebview](https://github.com/r0x0r/pywebview) · [uv](https://github.com/astral-sh/uv)
 
 DJ Karaoke Studio is an independent project and is not affiliated with Pioneer DJ / AlphaTheta or Deep Symmetry.
 
