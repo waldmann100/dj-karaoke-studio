@@ -111,6 +111,169 @@ def separate(wav_path):
     return vocals, mix - vocals
 
 
+def words_of(seg):
+    """Wörter eines Abschnitts mit Zeiten."""
+    words = []
+    for w in seg.words:
+        word = w.word.strip()
+        if not word:
+            continue
+        # Bruchstücke ohne Leerzeichen davor gehören zum vorigen Wort
+        # (außer in Schriften ohne Wortabstände wie Japanisch oder Thai)
+        if words and not w.word[0].isspace() and ord(word[0]) < 0x0E00 and ord(words[-1]["w"][-1]) < 0x0E00:
+            words[-1]["w"] += word
+            words[-1]["e"] = round(float(w.end), 2)
+        else:
+            words.append({"w": word, "s": round(float(w.start), 2), "e": round(float(w.end), 2)})
+    return words
+
+
+def match_words(text, heard):
+    """Ordnet Textwörter den gehörten Wörtern zu, in gleicher Reihenfolge: [index oder None]."""
+    from difflib import SequenceMatcher
+    from functools import lru_cache
+
+    def plain(w):
+        return "".join(c for c in w.lower() if c.isalnum())
+
+    @lru_cache(None)
+    def score(a, b):
+        if not a or not b:
+            return -1.0
+        r = 1.0 if a == b else SequenceMatcher(None, a, b, autojunk=False).ratio()
+        return r - 0.3 if r >= 0.65 else -1.0
+
+    A, B = [plain(w) for w in text], [plain(w) for w in heard]
+    n, m = len(A), len(B)
+    # best: bestes Ergebnis; run: bestes Ergebnis, das hier mit einem Treffer endet.
+    # Treffer direkt hintereinander zählen mehr, damit Allerweltswörter nicht irgendwo einrasten.
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    run = [[-1.0] * (m + 1) for _ in range(n + 1)]
+    joined = [[False] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            sc = score(A[i - 1], B[j - 1])
+            if sc > 0:
+                x, y = best[i - 1][j - 1] + sc, run[i - 1][j - 1] + sc + 0.5
+                joined[i][j] = run[i - 1][j - 1] >= 0 and y >= x
+                run[i][j] = y if joined[i][j] else x
+            best[i][j] = max(best[i - 1][j], best[i][j - 1], run[i][j])
+    out, i, j, follow = [None] * n, n, m, False
+    while i and j:
+        if follow or (run[i][j] >= 0 and best[i][j] == run[i][j]):
+            out[i - 1] = j - 1
+            follow = joined[i][j]
+            i, j = i - 1, j - 1
+        elif best[i][j] == best[i - 1][j]:
+            i -= 1
+        else:
+            j -= 1
+    return out
+
+
+def anchor_lines(rows, heard):
+    """Zeiten für jede Textzeile aus dem frei Gehörten, None für Zeilen ohne sicheren Treffer."""
+    match = match_words([w for r in rows for w in r], [h["w"] for h in heard])
+    out, pos = [], 0
+    for row in rows:
+        hits = [(k, heard[match[pos + k]]) for k in range(len(row)) if match[pos + k] is not None]
+        pos += len(row)
+        # Treffer, die zeitlich weit auseinander liegen, gehören nicht zur selben Zeile
+        groups = []
+        for h in hits:
+            last = groups[-1][-1] if groups else None
+            if last and h[1]["s"] - last[1]["e"] <= 1.5 + 0.8 * (h[0] - last[0] - 1):
+                groups[-1].append(h)
+            else:
+                groups.append([h])
+        hits = max(groups, key=len, default=[])
+        if len(hits) < max(1, 0.4 * len(row)):
+            out.append(None)
+            continue
+        words = [None] * len(row)
+        for k, h in hits:
+            words[k] = {"w": row[k], "s": h["s"], "e": h["e"]}
+        out.append(words)
+    # nicht gehörte Wörter einer sicheren Zeile zwischen ihre Nachbarn setzen
+    for n, words in enumerate(out):
+        if not words:
+            continue
+        before = next((x[-1]["e"] for x in reversed(out[:n]) if x and x[-1]), 0.0)
+        after = next((next(w for w in x if w)["s"] for x in out[n + 1:] if x), 1e9)
+        k = 0
+        while k < len(words):
+            if words[k]:
+                k += 1
+                continue
+            z = k
+            while z < len(words) and not words[z]:
+                z += 1
+            count = z - k
+            lo = words[k - 1]["e"] if k else max(before, words[z]["s"] - 0.3 * count)
+            hi = words[z]["s"] if z < len(words) else min(after, lo + 0.3 * count)
+            if hi - lo < 0.12 * count and k:              # Platz vom Wort davor nehmen
+                p = words[k - 1]
+                lo = max(p["s"] + 0.05, p["s"] + (p["e"] - p["s"]) / (count + 1))
+                p["e"] = round(lo, 2)
+                hi = max(hi, lo)
+            elif hi - lo < 0.12 * count:                  # oder vom Wort danach
+                q = words[z]
+                hi = q["s"] + (q["e"] - q["s"]) * count / (count + 1)
+                q["s"] = round(hi, 2)
+            step = (hi - lo) / count
+            for c in range(count):
+                words[k + c] = {"w": rows[n][k + c], "s": round(lo + step * c, 2), "e": round(lo + step * (c + 1), 2)}
+            k = z
+    return out
+
+
+def fit_text(model, audio, text, heard, language):
+    """Setzt den vorgegebenen Text auf die Stellen, an denen er wirklich zu hören ist."""
+    rows = [l.split() for l in text.splitlines() if l.split()]
+    out = anchor_lines(rows, heard)
+    sure = sum(len(r) for r, x in zip(rows, out) if x)
+    if sure < 0.25 * sum(map(len, rows)):
+        return None
+    n, total = 0, len(audio) / 16000
+    while n < len(rows):
+        if out[n]:
+            n += 1
+            continue
+        z = n
+        while z < len(rows) and not out[z]:
+            z += 1
+        lo = out[n - 1][-1]["e"] if n else 0.0
+        hi = out[z][0]["s"] if z < len(rows) else total
+        group, count = rows[n:z], sum(map(len, rows[n:z]))
+        flat = None
+        if hi - lo >= 0.2 * count:
+            # diese Zeilen nur in der Lücke zwischen den sicheren Nachbarn suchen
+            part = audio[int(lo * 16000):int(hi * 16000)]
+            try:
+                r = model.align(part, "\n".join(map(" ".join, group)), language=language, original_split=True)
+                flat = [w for seg in r.segments for w in words_of(seg)] if r else None
+            except Exception as e:
+                print(f"Lücke bei {lo:.0f} s nicht anpassbar: {type(e).__name__}")
+            if flat and len(flat) == count:
+                flat = [{**w, "s": round(min(hi, w["s"] + lo), 2), "e": round(min(hi, w["e"] + lo), 2)} for w in flat]
+            else:
+                flat = None
+        if not flat:
+            hi = max(lo, min(hi, lo + 0.35 * count))
+            step = (hi - lo) / count
+            flat = [{"s": round(lo + step * c, 2), "e": round(lo + step * (c + 1), 2)} for c in range(count)]
+        for k, row in enumerate(group):
+            part, flat = flat[:len(row)], flat[len(row):]
+            out[n + k] = [{"w": w, "s": x["s"], "e": x["e"]} for w, x in zip(row, part)]
+            out[n + k][0]["m"] = "u"                      # im Editor als unsicher markieren
+        n = z
+    last = 0.0
+    for w in (w for l in out for w in l):
+        w["s"] = max(w["s"], last)
+        w["e"] = last = max(w["e"], w["s"])
+    return out
+
+
 def recognise(vocal_wav, text, language, model_name):
     import stable_whisper
     import soundfile as sf
@@ -129,32 +292,27 @@ def recognise(vocal_wav, text, language, model_name):
         language = max(probs, key=probs.get)
         print(f"  Erkannte Sprache: {language}")
 
+    # Erst frei zuhören: so landen „ma ma ma“ und andere Einwürfe, die nicht
+    # im Text stehen, nicht fälschlich auf der nächsten Textzeile.
+    result = model.transcribe(audio, language=language, fp16=False, condition_on_previous_text=False)
+    segments = result.segments if result is not None else []
     if text:
+        heard = [w for seg in segments for w in words_of(seg)]
+        lines = fit_text(model, audio, text, heard, language)
+        if lines:
+            return lines, language
+        # kaum etwas wiedererkannt: ganzen Text auf den ganzen Song legen
         result = model.align(audio, text, language=language, original_split=True)
-    else:
-        result = model.transcribe(audio, language=language, fp16=False,
-                                  condition_on_previous_text=False)
-        if result is not None:
-            result.split_by_length(max_chars=38)
-    if result is None or not result.segments:
+        segments = result.segments if result is not None else []
+    elif segments:
+        result.split_by_length(max_chars=38)
+        segments = result.segments
+    lines = [w for w in map(words_of, segments) if w]
+    if not lines:
         sys.exit("Es wurde kein Gesang erkannt.")
-
-    lines = []
-    for seg in result.segments:
-        words = []
-        for w in seg.words:
-            word = w.word.strip()
-            if not word:
-                continue
-            # Bruchstücke ohne Leerzeichen davor gehören zum vorigen Wort
-            # (außer in Schriften ohne Wortabstände wie Japanisch oder Thai)
-            if words and not w.word[0].isspace() and ord(word[0]) < 0x0E00 and ord(words[-1]["w"][-1]) < 0x0E00:
-                words[-1]["w"] += word
-                words[-1]["e"] = round(float(w.end), 2)
-            else:
-                words.append({"w": word, "s": round(float(w.start), 2), "e": round(float(w.end), 2)})
-        if words:
-            lines.append(words)
+    if text:
+        for l in lines:
+            l[0]["m"] = "u"
     return lines, language
 
 
@@ -232,7 +390,7 @@ def work(a):
     print("SONG " + base.name, flush=True)
 
 
-VERSION = "2.6"
+VERSION = "2.7"
 REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
 LOG = collections.deque(maxlen=200)
 
@@ -418,7 +576,8 @@ class Library:
             lines = []
             for line in d["lines"]:
                 words = [{"w": " ".join(str(w["w"]).split()), "s": round(float(w["s"]), 2),
-                          "e": round(float(w["e"]), 2)} for w in line]
+                          "e": round(float(w["e"]), 2), **({"m": w["m"]} if w.get("m") in ("u", "k") else {})}
+                         for w in line]
                 words = [w for w in words if w["w"]]
                 if any(not 0 <= w["s"] <= w["e"] < 1e5 for w in words):
                     raise ValueError("Ungültige Zeitangabe.")
@@ -1545,6 +1704,7 @@ main{display:flex;flex-direction:column;min-height:0;min-width:0}
 #lines li:hover input,#lines input:focus{border-color:var(--line);background:#0b0e12}
 #lines li button{padding:3px 8px;background:none;border-color:transparent;color:var(--soft)}
 #lines li button:hover{border-color:var(--line);color:var(--text)}
+#lines .check{color:var(--hot);border-color:#6b5a1e;font-size:13px}
 #lines .acts{visibility:hidden}
 #lines li:hover .acts,#lines li.sel .acts,#lines li:focus-within .acts{visibility:visible}
 dialog{margin:auto;background:var(--side);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:22px;width:min(560px,92vw)}
@@ -1641,6 +1801,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <dt>O, G, I</dt><dd>Schaltet auch während der Wiedergabe zwischen Original, Gesang und Instrumental um.</dd>
   <dt>Einklopfen</dt><dd>Startet 2 Sekunden vor der markierten Zeile. Tempo 75 % macht es leichter.</dd>
   <dt>Vergleichen</dt><dd>Originaltext einfügen: Du siehst Zeile für Zeile, was abweicht, und übernimmst nur, was stimmt.</dd>
+  <dt>Zeit prüfen</dt><dd>Steht an Zeilen, die im Gesang nicht sicher wiedergefunden wurden. Kurz anhören und bei Bedarf einklopfen.</dd>
   <dt>Neu berechnen</dt><dd>Passt alle Zeiten automatisch an deinen korrigierten Text an. Zeiten von Hand gehen dabei verloren, „Rückgängig“ holt sie zurück.</dd>
 </dl><div class="end"><button class="main">Schließen</button></div></form></dialog>
 <script src="/shared.js"></script>
@@ -1751,6 +1912,8 @@ $("undo").onclick = () => step(undo, redo);
 $("redo").onclick = () => step(redo, undo);
 
 // ---------- Zeilen ----------
+// m: "u" = Zeit unsicher, "k" = von Hand bestätigt
+const unsure = l => l[0].m !== "k" && (l[0].m === "u" || l.some((w, i) => w.e - w.s < 0.03 || (i && w.s - l[i - 1].e > 4)));
 const text = l => l.map(w => w.w).join(" ");
 const flat = () => cur.lines.flat();
 function retime(old, words, lo, hi) {
@@ -1811,6 +1974,12 @@ function render() {
     inp.value = text(l); inp.setAttribute("aria-label", "Zeile " + (i + 1));
     add.textContent = "+"; add.title = "Neue Zeile danach"; add.setAttribute("aria-label", add.title);
     rm.textContent = "Löschen"; acts.className = "acts"; acts.append(add, rm);
+    const side = document.createElement("span"); side.append(acts);
+    if (unsure(l)) {
+      const c = document.createElement("button"); c.className = "check"; c.textContent = "Zeit prüfen";
+      c.title = "Die Zeiten dieser Zeile sind unsicher. Anhören, bei Bedarf einklopfen. Ein Klick blendet den Hinweis aus.";
+      c.onclick = () => change(() => { l[0].m = "k"; }); side.prepend(c);
+    }
     p.onclick = () => { select(i); audio.currentTime = Math.max(0, l[0].s - 0.3); audio.play(); };
     inp.onfocus = () => { select(i); if (audio.paused) { audio.currentTime = l[0].s; reveal(l[0].s); } };
     inp.onchange = () => { if (inp.isConnected) { const v = inp.value; change(() => setText(i, v)); } };
@@ -1836,7 +2005,7 @@ function render() {
     };
     add.onclick = () => { change(() => addAfter(i)); focusLine(i + 1, "all"); };
     rm.onclick = () => change(() => cur.lines.splice(i, 1));
-    li.append(p, t, inp, acts); if (i === sel) li.className = "sel"; return li;
+    li.append(p, t, inp, side); if (i === sel) li.className = "sel"; return li;
   }));
   if (!cur.lines.length) {
     const li = document.createElement("li"), b = document.createElement("button");
@@ -1852,7 +2021,7 @@ function nudge(d) {
   if (!cur.lines[sel]) return;
   const line = cur.lines[sel], [lo, hi] = bounds(sel);
   d = d < 0 ? Math.max(d, Math.min(0, lo - line[0].s)) : Math.min(d, Math.max(0, hi - line.at(-1).e));
-  change(() => line.forEach(w => { w.s = r2(w.s + d); w.e = r2(w.e + d); }));
+  change(() => { line.forEach(w => { w.s = r2(w.s + d); w.e = r2(w.e + d); }); if (line[0].m) line[0].m = "k"; });
 }
 $("earlier").onclick = () => nudge(-0.05); $("later").onclick = () => nudge(0.05);
 
@@ -1924,7 +2093,7 @@ cv.onpointermove = e => {
     w.e = r2(Math.min(next ? next.e - 0.04 : cur.duration, Math.max(drag.e + d, drag.s + 0.04))); if (next) next.s = Math.max(ns, w.e);
   }
 };
-cv.onpointerup = cv.onpointercancel = () => { const d = drag; drag = null; if (d && !d.seek) commit(d.before); };
+cv.onpointerup = cv.onpointercancel = () => { const d = drag; drag = null; if (d && !d.seek) { const f = cur.lines[d.li][0]; if (f.m && snap() !== d.before) f.m = "k"; commit(d.before); } };
 cv.addEventListener("wheel", e => { if (!cur) return; e.preventDefault(); start = clampStart(start + (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / cv.clientWidth * span()); }, {passive: false});
 
 // ---------- Abspielen, Einklopfen ----------
@@ -1948,7 +2117,7 @@ function doTap() {
   l.slice(tap.w).forEach(x => { x.s = r2(x.s + d); x.e = r2(x.e + d); });
   if (prev) prev.e = l[tap.w - 1] ? t : Math.min(prev.e, t);
   tap.n++; select(tap.l); $("lines").children[tap.l]?.scrollIntoView({block: "nearest"});
-  if (++tap.w >= l.length) { tap.l++; tap.w = 0; if (!cur.lines[tap.l]) endTap(); }
+  if (++tap.w >= l.length) { l[0].m = "k"; tap.l++; tap.w = 0; if (!cur.lines[tap.l]) endTap(); }
 }
 function endTap() {
   const b = tap.before, n = tap.n; tap = null; audio.pause(); $("tapinfo").hidden = true; $("tap").textContent = "Zeiten einklopfen";
