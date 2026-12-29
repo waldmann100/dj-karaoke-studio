@@ -1,0 +1,5 @@
+#!/bin/bash
+P="$2/DJ Karaoke Studio/Programm"
+"$P/python/bin/python3" "$P/karaoke_studio.py" --nach-installation >> "$P/protokoll.txt" 2>&1
+open "$2/DJ Karaoke Studio" >/dev/null 2>&1
+exit 0

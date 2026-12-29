@@ -1,0 +1,5 @@
+DJ Karaoke Studio wird in den Ordner „DJ Karaoke Studio“ in deinem Benutzerordner installiert. Dort liegt alles zusammen: Programm, Songs und KI-Modelle.
+
+Ist schon eine ältere Version da, bleiben deine Songs, Texte und Modelle erhalten.
+
+Beim ersten Song lädt das Programm die KI-Modelle aus dem Internet (etwa 2 GB, für „Genau“ zusätzlich etwa 5 GB).

@@ -10,6 +10,8 @@
 #   "imageio-ffmpeg",
 #   "mutagen",
 #   "pywebview>=6.2,<7",
+#   "transformers>=4.50,<5",
+#   "melband-roformer-infer==0.1.5",
 # ]
 # ///
 """DJ Karaoke Studio: Songs einlesen, Texte und Zeiten bearbeiten, Beamer-Anzeige.
@@ -27,7 +29,6 @@ import os
 import plistlib
 import re
 import secrets
-import shlex
 import shutil
 import struct
 import subprocess
@@ -44,13 +45,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 RATE = 44100
+# Windows: keine schwarzen Konsolenfenster für Hilfsprogramme
+QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}
 
 
 def ffmpeg_setup(tmp):
     """Stellt das mitgelieferte ffmpeg unter dem Namen 'ffmpeg' bereit."""
     import imageio_ffmpeg
-    link = Path(tmp) / "ffmpeg"
-    link.symlink_to(imageio_ffmpeg.get_ffmpeg_exe())
+    if os.name == "nt":
+        shutil.copyfile(imageio_ffmpeg.get_ffmpeg_exe(), Path(tmp) / "ffmpeg.exe")
+    else:
+        (Path(tmp) / "ffmpeg").symlink_to(imageio_ffmpeg.get_ffmpeg_exe())
     os.environ["PATH"] = f"{tmp}{os.pathsep}{os.environ['PATH']}"
 
 
@@ -58,7 +63,7 @@ def decode(src, dst, rate, channels):
     r = subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0",
          "-ac", str(channels), "-ar", str(rate), str(dst)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, errors="replace", **QUIET)
     if r.returncode:
         sys.exit(f"Die Audiodatei lässt sich nicht lesen:\n{r.stderr.strip()}")
 
@@ -83,7 +88,44 @@ def read_tags(path):
     return title or Path(path).stem, artist
 
 
-def separate(wav_path):
+def devices():
+    import torch
+    return (["cuda"] if torch.cuda.is_available() else []) + (
+        ["mps"] if torch.backends.mps.is_available() else []) + ["cpu"]
+
+
+def lead_voice(vocals):
+    """Trennt den Gesang in (Hauptstimme, Chor)."""
+    import torch
+    import yaml
+    from mel_band_roformer.download import ensure_model_assets
+    from mel_band_roformer.inference import SafeLoaderWithTuple
+    from mel_band_roformer.utils import demix_track, get_model_from_config
+    from ml_collections import ConfigDict
+
+    folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "roformer"
+    weights, conf = ensure_model_assets("roformer-model-mel-roformer-karaoke-aufr33-viperx"
+                                        if os.environ.get("KARAOKE_CHOR") == "aufr33"
+                                        else "roformer-model-melband-roformer-karaoke-by-becruily", folder)
+    with open(conf, encoding="utf-8") as f:
+        config = ConfigDict(yaml.load(f, Loader=SafeLoaderWithTuple))
+    model = get_model_from_config("mel_band_roformer", config)
+    model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+    model.eval()
+    for dev in devices():
+        try:
+            out, _ = demix_track(config, model.to(dev), vocals, torch.device(dev))
+            break
+        except Exception as e:
+            if dev == "cpu":
+                raise
+            print(f"  {dev} nicht nutzbar ({type(e).__name__}), nehme die CPU ...")
+    name = next((k for k in out if k.lower() in ("vocals", "karaoke", "lead")), next(iter(out)))
+    lead = torch.from_numpy(out[name])[:, :vocals.shape[1]]
+    return lead, vocals - lead
+
+
+def separate(wav_path, name="htdemucs"):
     """Trennt Gesang und Musik. Liefert (gesang, musik) als [kanal, sample]."""
     import soundfile as sf
     import torch
@@ -92,13 +134,12 @@ def separate(wav_path):
 
     data, _ = sf.read(wav_path, dtype="float32", always_2d=True)
     mix = torch.from_numpy(data.T.copy())
-    model = get_model("htdemucs")
+    model = get_model(name)
     model.eval()
     mean, std = mix.mean(), mix.std() + 1e-8
     x = ((mix - mean) / std)[None]
 
-    devices = (["mps"] if torch.backends.mps.is_available() else []) + ["cpu"]
-    for dev in devices:
+    for dev in devices():
         try:
             with torch.no_grad():
                 out = apply_model(model, x, device=dev, progress=True)[0]
@@ -293,7 +334,172 @@ def fit_text(model, audio, text, heard, language):
     return out
 
 
-def recognise(vocal_wav, text, language, model_name):
+# Modelle, die Laute erkennen: daraus kommen die genauen Wortanfänge (alle Apache 2.0)
+SOUND_MODELS = {
+    "en": "facebook/wav2vec2-large-960h-lv60-self",
+    "de": "jonatasgrosman/wav2vec2-large-xlsr-53-german",
+    "fr": "jonatasgrosman/wav2vec2-large-xlsr-53-french",
+    "es": "jonatasgrosman/wav2vec2-large-xlsr-53-spanish",
+    "it": "jonatasgrosman/wav2vec2-large-xlsr-53-italian",
+}
+FRAMES = 50      # Lautwerte pro Sekunde
+
+
+def sound_matrix(audio, language):
+    """Wahrscheinlichkeit jedes Buchstabens alle 20 ms: (matrix, alphabet, leerzeichen-nr)."""
+    import json as js
+    import torch
+    from huggingface_hub import hf_hub_download
+    from transformers import Wav2Vec2ForCTC
+
+    name = SOUND_MODELS[language]
+    with open(hf_hub_download(name, "vocab.json"), encoding="utf-8") as f:
+        alphabet = js.load(f)
+    model = Wav2Vec2ForCTC.from_pretrained(name).eval()
+    blank = model.config.pad_token_id
+    return sound_frames(model, torch.from_numpy(audio)), alphabet, blank
+
+
+def sound_frames(model, audio, core=20, edge=2):
+    import torch
+    hop, total = 16000 // FRAMES, len(audio)
+    out = None
+    dev = devices()[0]
+    if dev == "mps":
+        dev = "cpu"                                     # auf der CPU zuverlässiger und schnell genug
+    model = model.to(dev)
+    for begin in range(0, total, core * 16000):
+        a, b = max(0, begin - edge * 16000), min(total, begin + (core + edge) * 16000)
+        part = audio[a:b]
+        if len(part) < 1600:
+            break
+        part = (part - part.mean()) / (part.std() + 1e-5)
+        with torch.no_grad():
+            logp = model(part[None].to(dev)).logits[0].log_softmax(-1).cpu()
+        if out is None:
+            out = torch.full((total // hop + 1, logp.shape[1]), -20.0)
+            out[:, model.config.pad_token_id] = 0.0
+        skip = (begin - a) // hop
+        keep = min(len(logp) - skip, core * FRAMES, len(out) - begin // hop)
+        if keep > 0:
+            out[begin // hop:begin // hop + keep] = logp[skip:skip + keep]
+    return out
+
+
+def spell(word, alphabet):
+    """Buchstaben-Nummern eines Wortes in der Schreibweise des Modells."""
+    import unicodedata
+    word = word.replace("’", "'")
+    word = word.upper() if "A" in alphabet else word.lower()
+    out = []
+    for c in word:
+        if c in alphabet:
+            out.append(alphabet[c])
+        else:
+            out += [alphabet[x] for x in unicodedata.normalize("NFD", c) if x in alphabet and x.isalpha()]
+    return out
+
+
+def place(scores, tokens, blank):
+    """Beste Verteilung der Buchstaben auf die Zeit: [(erstes Bild, letztes Bild + 1, Güte)]."""
+    import numpy as np
+    # Zustände: Pause, Buchstabe 1, Pause, Buchstabe 2, ..., Pause
+    states = np.full(2 * len(tokens) + 1, blank)
+    states[1::2] = tokens
+    cost = scores[:, states]
+    frames, count = cost.shape
+    jump = np.zeros(count, bool)                       # Pause zwischen zwei Buchstaben überspringen
+    jump[3::2] = states[3::2] != states[1:-2:2]
+    best = np.full(count, -np.inf)
+    best[:2] = cost[0, :2]
+    back = np.zeros((frames, count), np.int8)
+    for t in range(1, frames):
+        one = np.concatenate(([-np.inf], best[:-1]))
+        two = np.where(jump, np.concatenate(([-np.inf] * 2, best[:-2])), -np.inf)
+        options = np.stack((best, one, two))
+        back[t] = options.argmax(0)
+        best = options.max(0) + cost[t]
+    state = count - 1 if best[-1] >= best[-2] else count - 2
+    if not np.isfinite(best[state]):
+        return None
+    out = [None] * len(tokens)
+    for t in range(frames - 1, -1, -1):
+        if state % 2:
+            k, p = state // 2, float(np.exp(cost[t, state]))
+            out[k] = (t, out[k][1] if out[k] else t + 1, max(p, out[k][2] if out[k] else 0))
+        state -= back[t, state]
+    return out
+
+
+def refine(lines, matrix, alphabet, blank):
+    """Schiebt die Wörter jeder Zeile auf die Stelle, an der ihre Laute zu hören sind."""
+    matrix = matrix.numpy()
+    gap = alphabet.get("|")
+    shown = [l for l in lines if l[0].get("m") != "x"]
+    moved = 0
+    for n, line in enumerate(shown):
+        tokens, owner = [], []
+        for k, w in enumerate(line):
+            t = spell(w["w"], alphabet)
+            if t and tokens and gap is not None:
+                tokens.append(gap)
+                owner.append(-1)
+            tokens += t
+            owner += [k] * len(t)
+        if not tokens:
+            continue
+        before = shown[n - 1][-1]["e"] if n else 0.0
+        after = shown[n + 1][0]["s"] if n + 1 < len(shown) else len(matrix) / FRAMES
+        lo = max(line[0]["s"] - 0.8, before - 0.1, 0.0)
+        hi = max(min(line[-1]["e"] + 0.8, after + 0.1), lo)
+        a, b = int(lo * FRAMES), min(len(matrix), int(hi * FRAMES) + 1)
+        if b - a < len(tokens) + sum(x == y for x, y in zip(tokens, tokens[1:])) + 2:
+            continue
+        spans = place(matrix[a:b], tokens, blank)
+        if not spans:
+            continue
+        found = {}
+        for span, k in zip(spans, owner):
+            if k >= 0:
+                x = found.setdefault(k, [span[0], span[1], []])
+                x[1] = span[1]
+                x[2].append(span[2])
+        sure = sum(sum(x[2]) / len(x[2]) for x in found.values()) / len(found)
+        if sure < 0.2 or any(abs((a + x[0]) / FRAMES - line[k]["s"]) > 1.5 for k, x in found.items()):
+            continue
+        for k, x in found.items():
+            line[k]["s"] = round((a + x[0]) / FRAMES, 2)
+        for k, w in enumerate(line):
+            nxt = line[k + 1]["s"] if k + 1 < len(line) else max(after, w["s"] + 0.1)
+            end = (a + found[k][1]) / FRAMES + 0.06 if k in found else w["e"]
+            # gehaltene Töne reichen weiter als der letzte erkannte Laut
+            end = max(end, w["e"] if w["e"] - end < 3 else end)
+            if nxt - end < 0.3:
+                end = nxt if k + 1 < len(line) else min(end, nxt)
+            w["e"] = round(max(w["s"] + 0.04, min(end, nxt)), 2)
+        if sure > 0.5 and line[0].get("m") == "u":
+            del line[0]["m"]
+        moved += 1
+    last = 0.0
+    for w in (w for l in shown for w in l):
+        w["s"] = round(max(w["s"], last), 2)
+        w["e"] = last = round(max(w["e"], w["s"]), 2)
+    return moved
+
+
+def sharpen(lines, audio, language):
+    """Lautgenaue Zeiten. Klappt es nicht, bleiben die bisherigen."""
+    if language not in SOUND_MODELS:
+        print(f"  Für „{language}“ gibt es kein Lautmodell, die Zeiten bleiben wortgenau.")
+        return
+    try:
+        moved = refine(lines, *sound_matrix(audio, language))
+        print(f"  Lautgenaue Zeiten für {moved} von {len(lines)} Zeilen")
+    except Exception as e:
+        print(f"  Lautgenaue Zeiten nicht möglich ({type(e).__name__}: {e})")
+
+
+def recognise(vocal_wav, text, language, model_name, fine=False):
     import stable_whisper
     import soundfile as sf
     import whisper
@@ -319,6 +525,8 @@ def recognise(vocal_wav, text, language, model_name):
     if text:
         lines = fit_text(model, audio, text, heard, language)
         if lines:
+            if fine:
+                sharpen(lines, audio, language)
             return lines, language, heard
         # kaum etwas wiedererkannt: ganzen Text auf den ganzen Song legen
         result = model.align(audio, text, language=language, original_split=True)
@@ -332,6 +540,8 @@ def recognise(vocal_wav, text, language, model_name):
     if text:
         for l in lines:
             l[0]["m"] = "u"
+    if fine:
+        sharpen(lines, audio, language)
     return lines, language, heard
 
 
@@ -340,7 +550,7 @@ def stamp(t):
     return f"{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
-def write_outputs(base, title, artist, language, duration, lines, heard=(), skip=()):
+def write_outputs(base, title, artist, language, duration, lines, **extra):
     def path(ext):
         return base.with_name(base.name + ext)
 
@@ -349,9 +559,9 @@ def write_outputs(base, title, artist, language, duration, lines, heard=(), skip
     part.write_text(json.dumps(
         {"title": title, "artist": artist, "language": language,
          "duration": round(duration, 2), "lines": lines,
-         "heard": list(heard), "skip": list(skip)},
+         **extra},
         ensure_ascii=False, indent=1), encoding="utf-8")
-    part.replace(path(".json"))
+    swap(part, path(".json"))
 
     every = lines
     lines = [l for l in lines if l[0].get("m") != "x"]      # nicht gesungene Zeilen weglassen
@@ -376,43 +586,78 @@ def write_outputs(base, title, artist, language, duration, lines, heard=(), skip
 # ---------- Verarbeitung (läuft als eigener Prozess) ----------
 def work(a):
     """Einen Song einlesen oder (mit --neu) nur die Zeiten neu berechnen."""
+    import soundfile as sf
     text = a.text.read_text(encoding="utf-8") if a.text else None
     if text:
         text = "\n".join(l.strip() for l in text.splitlines() if l.strip())
-    with tempfile.TemporaryDirectory() as tmp:
+    stem = "htdemucs_ft" if a.genau else "htdemucs"
+
+    def step(name):
+        print("STUFE " + name, flush=True)
+
+    def save(path, d):
+        tmp = path.with_name(path.name + ".neu")
+        sf.write(tmp, d.clamp(-1, 1).numpy().T, RATE, subtype="PCM_16", format="WAV")
+        swap(tmp, path)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         ffmpeg_setup(tmp)
+        mix = Path(tmp) / "mix.wav"
+        old = {}
         if a.neu:
             base = a.ordner / a.neu
             old = json.loads(base.with_name(base.name + ".json").read_text(encoding="utf-8"))
             title, artist, duration = old["title"], old.get("artist", ""), old["duration"]
             text = "\n".join(" ".join(w["w"] for w in l) for l in old["lines"] if l)
             language = old.get("language")
-            vocal_file = base.with_name(base.name + " (Gesang).wav")
         else:
-            import soundfile as sf
             title, artist = read_tags(a.song)
             language = a.sprache
-            name = re.sub(r'[/\\:*?"<>|]', "_", f"{artist} - {title}" if artist else title).strip(". ")[:150] or "Song"
+            name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", f"{artist} - {title}" if artist else title)
+            name = name.strip(". ")[:120].strip(". ") or "Song"
             base = a.ordner / name
             if base.with_name(name + ".json").exists():
                 sys.exit("Dieser Song ist schon in der Liste. Lösche ihn dort, um ihn neu zu verarbeiten.")
-            vocal_file = a.ordner / f"{name} (Gesang).wav"
-            print("STUFE Trenne Gesang und Musik", flush=True)
-            full = Path(tmp) / "mix.wav"
-            decode(a.song, full, RATE, 2)
-            duration = sf.info(full).duration
-            vocals, inst = separate(full)
-            for f, d in ((vocal_file, vocals), (a.ordner / f"{name} (Instrumental).wav", inst)):
-                sf.write(f, d.clamp(-1, 1).numpy().T, RATE, subtype="PCM_16")
-        print("STUFE " + ("Passe Zeiten an" if text else "Erkenne Text"), flush=True)
+
+        def part(kind):
+            return base.with_name(f"{base.name} ({kind}).wav")
+
+        fresh = not a.neu or (a.genau and old.get("stem") != "htdemucs_ft" and part("Instrumental").is_file())
+        if fresh:
+            step("Trenne Gesang und Musik")
+            if a.neu:
+                # das Original aus den beiden Spuren zurückgewinnen
+                x, _ = sf.read(part("Gesang"), dtype="float32", always_2d=True)
+                y, _ = sf.read(part("Instrumental"), dtype="float32", always_2d=True)
+                sf.write(mix, (x + y).clip(-1, 1), RATE, subtype="FLOAT")
+            else:
+                decode(a.song, mix, RATE, 2)
+                duration = sf.info(mix).duration
+            vocals, inst = separate(mix, stem)
+            save(part("Gesang"), vocals)
+            save(part("Instrumental"), inst)
+        else:
+            stem = old.get("stem", "htdemucs")
+        source = part("Gesang")
+        if a.chor and (fresh or not part("Hauptstimme").is_file()):
+            step("Trenne Hauptstimme und Chor")
+            import torch
+            x, _ = sf.read(part("Gesang"), dtype="float32", always_2d=True)
+            lead, choir = lead_voice(torch.from_numpy(x.T.copy()))
+            save(part("Hauptstimme"), lead)
+            save(part("Chor"), choir)
+        if a.chor:
+            source = part("Hauptstimme")
+        step("Passe Zeiten an" if text else "Erkenne Text")
         mono = Path(tmp) / "vocals16k.wav"
-        decode(vocal_file, mono, 16000, 1)
-        lines, language, heard = recognise(mono, text, language, a.modell)
-    write_outputs(base, title, artist, language, duration, lines, heard)
+        decode(source, mono, 16000, 1)
+        lines, language, heard = recognise(mono, text, language, a.modell or ("large-v3" if a.genau else "turbo"), a.genau)
+    write_outputs(base, title, artist, language, duration, lines, heard=heard, skip=[], stem=stem,
+                  mode={"genau": a.genau, "chor": a.chor})
     print("SONG " + base.name, flush=True)
 
 
-VERSION = "2.8"
+VERSION = "3.0"
 REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
 LOG = collections.deque(maxlen=200)
 
@@ -425,11 +670,34 @@ def log(msg):
 
 def cpu_load(pid):
     """Prozessorlast in Prozent, None wenn nicht messbar."""
+    if os.name == "nt":
+        return windows_load(pid)
     try:
         r = subprocess.run(["ps", "-o", "%cpu=", "-p", str(pid)], capture_output=True, text=True, timeout=3)
         return float(r.stdout.strip().replace(",", "."))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def windows_load(pid, seen={}):
+    """Wie cpu_load: verbrauchte Rechenzeit seit der letzten Messung."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = wintypes.HANDLE
+    handle = k.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    t = [wintypes.FILETIME() for _ in range(4)]
+    ok = k.GetProcessTimes(wintypes.HANDLE(handle), *map(ctypes.byref, t))
+    k.CloseHandle(wintypes.HANDLE(handle))
+    if not ok:
+        return None
+    used, now = sum((x.dwHighDateTime << 32) + x.dwLowDateTime for x in t[2:]) / 1e7, time.monotonic()
+    before = seen.get(pid)
+    seen.clear()
+    seen[pid] = (used, now)
+    return 100 * (used - before[0]) / max(0.1, now - before[1]) if before else None
 
 
 class Jobs:
@@ -518,9 +786,11 @@ class Jobs:
                 job.update(state="läuft", message="Startet", _start=now, _seen=now, _checked=0, _busy=now)
                 log(f"Verarbeite: {job['name']}")
                 self.proc = subprocess.Popen(
+                    # unter Windows ohne Konsolenfenster
                     [sys.executable, os.path.abspath(__file__), "--ordner", str(self.folder), *job["_args"]],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                    env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80"})
+                    env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "COLUMNS": "80"},
+                    **QUIET)
             stage, tail, buf = "Startet", [], b""
             while True:
                 chunk = self.proc.stdout.read1(4096)
@@ -557,7 +827,8 @@ class Jobs:
 
 
 # ---------- Songs ----------
-SUFFIXES = (".json", ".lrc", ".csv", ".txt", " (Gesang).wav", " (Instrumental).wav", " (Original).txt", " (Original).wav")
+TRACKS = {"original": "Original", "gesang": "Gesang", "musik": "Instrumental", "haupt": "Hauptstimme", "chor": "Chor"}
+SUFFIXES = (".json", ".lrc", ".csv", ".txt", " (Original).txt", *(f" ({t}).wav" for t in TRACKS.values()))
 
 
 class Library:
@@ -580,6 +851,7 @@ class Library:
                         self.cache[p] = (stamp, {
                             "id": p.stem, "title": d["title"], "artist": d.get("artist") or "",
                             "duration": d["duration"], "language": d.get("language") or "",
+                            "mode": d.get("mode") or {}, "stem": d.get("stem") or "htdemucs",
                             "heard": d.get("heard") or [], "skip": d.get("skip") or [],
                             "lines": sorted((l for l in d["lines"] if l), key=lambda l: l[0]["s"])})
                     out.append(self.cache[p][1])
@@ -607,8 +879,9 @@ class Library:
                 if words:
                     lines.append(words)
             write_outputs(self.path(d["id"], ""), str(d["title"]).strip() or old["title"],
-                          str(d["artist"]).strip(), old["language"], old["duration"], lines, old["heard"],
-                          [round(float(x), 2) for x in d.get("skip", old["skip"])])
+                          str(d["artist"]).strip(), old["language"], old["duration"], lines, heard=old["heard"],
+                          skip=[round(float(x), 2) for x in d.get("skip", old["skip"])],
+                          stem=old["stem"], mode=old["mode"])
 
     def delete(self, sid):
         with self.lock:
@@ -618,7 +891,7 @@ class Library:
             trash.mkdir(parents=True, exist_ok=True)
             for s in SUFFIXES:
                 if self.path(sid, s).exists():
-                    shutil.move(self.path(sid, s), trash / f"{sid}{s}")
+                    patient(shutil.move, self.path(sid, s), trash / f"{sid}{s}")
 
     def original(self, sid):
         """Original als WAV, beim ersten Mal aus Gesang und Instrumental zusammengesetzt."""
@@ -636,7 +909,7 @@ class Library:
                 while x := a.readframes(1 << 18):
                     mix = np.frombuffer(x, np.int16).astype(np.int32) + np.frombuffer(b.readframes(1 << 18), np.int16)
                     w.writeframes(mix.clip(-32768, 32767).astype(np.int16).tobytes())
-            tmp.replace(out)
+            swap(tmp, out)
             return out
 
     def peaks(self, sid):
@@ -661,6 +934,10 @@ class Library:
             return float(json.loads(self.settings.read_text()))
         except (OSError, ValueError, TypeError):
             return 0.0
+
+
+def quality(d):
+    return [f"--{k}" for k in ("genau", "chor") if d.get(k)]
 
 
 # ---------- Webserver ----------
@@ -750,7 +1027,7 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             html = "text/html; charset=utf-8"
             if url.path == "/":
-                return self.reply(STUDIO.encode(), html)
+                return self.reply(for_system(STUDIO).encode(), html)
             if url.path == "/anzeige":
                 return self.reply(DISPLAY.encode(), html)
             if url.path == "/shared.js":
@@ -771,7 +1048,9 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                     return self.reply({}, code=502)
             if url.path == "/songs":
                 bg = lib.background()
-                return self.reply({"songs": lib.songs(), "offset": lib.offset(),
+                return self.reply({"songs": [{**s, "tracks": [k for k, t in TRACKS.items()
+                                                           if k == "original" or lib.path(s["id"], f" ({t}).wav").is_file()]}
+                                              for s in lib.songs()], "offset": lib.offset(),
                                    "background": bg.stat().st_mtime_ns // 1000000 if bg else 0})
             if url.path == "/jobs":
                 return self.reply(jobs.public())
@@ -786,7 +1065,7 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                 if q.get("spur") == "original":
                     p = lib.original(q["id"])
                 else:
-                    p = lib.path(q["id"], " (Instrumental).wav" if q.get("spur") == "musik" else " (Gesang).wav")
+                    p = lib.path(q["id"], f" ({TRACKS.get(q.get('spur'), 'Gesang')}).wav")
                 if p.is_file():
                     return self.send_file(p)
             self.reply(b"", code=404)
@@ -852,13 +1131,13 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                 s = lib.get(d["id"])
                 if not s or not s["lines"]:
                     return self.fail("Dieser Song hat noch keinen Text.")
-                jobs.add(s["title"], [f"--neu={s['id']}"], song=s["id"])
+                jobs.add(s["title"], [f"--neu={s['id']}", *quality(d)], song=s["id"])
             elif url.path == "/import":
                 if not re.fullmatch(r"[0-9a-f]{16}", d["token"]):
                     return self.fail("Unbekannte Datei.")
                 box = uploads / d["token"]
                 song = next(p for p in box.iterdir())
-                args = [f"--song={song}"]
+                args = [f"--song={song}", *quality(d)]
                 if d.get("text", "").strip():
                     # der Text liegt außerhalb des Song-Ordners, damit iterdir eindeutig bleibt
                     t = uploads / f"{d['token']}.txt"
@@ -894,10 +1173,7 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
             elif url.path == "/folder":
                 if not lib.get(d["id"]):
                     return self.fail("Diesen Song gibt es nicht mehr.")
-                if sys.platform != "darwin":
-                    return self.fail(f"Die Tonspuren liegen hier: {lib.folder}")
-                p = lib.path(d["id"], " (Gesang).wav")
-                subprocess.run(["open", "-R", str(p)] if p.exists() else ["open", str(lib.folder)], timeout=10)
+                show_file(lib.path(d["id"], " (Gesang).wav"), lib.folder)
             elif url.path == "/web":
                 webbrowser.open("https://www.google.com/search?" + urlencode({"q": str(d["q"])[:300]}))
             elif url.path == "/clipboard":
@@ -926,6 +1202,25 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
     return Handler
 
 
+def show_file(path, folder):
+    """Zeigt eine Datei im Finder oder Explorer."""
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-R", str(path)] if path.exists() else ["open", str(folder)], timeout=10)
+    elif os.name == "nt":
+        if path.exists():
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            os.startfile(folder)
+    else:
+        raise ValueError(f"Die Tonspuren liegen hier: {folder}")
+
+
+def for_system(page):
+    if os.name == "nt":
+        page = page.replace("Cmd + Shift + Z", "Strg + Umschalt + Z").replace("Cmd", "Strg").replace("im Finder", "im Explorer")
+    return page
+
+
 # ---------- Mac-App ----------
 def stop_running(port):
     """Beendet eine laufende ältere Fassung, damit nach dem Update die neue startet."""
@@ -945,13 +1240,28 @@ def stop_running(port):
         pass
 
 
+def patient(action, *args):
+    """Windows sperrt Dateien, die gerade gelesen werden: kurz warten und noch einmal versuchen."""
+    for n in range(40):
+        try:
+            return action(*args)
+        except PermissionError:
+            if os.name != "nt" or n == 39:
+                raise
+            time.sleep(0.1)
+
+
+def swap(new, old):
+    patient(os.replace, new, old)
+
+
 HOME = Path.home() / "DJ Karaoke Studio"      # alles an einem Ort
 OLD_SONGS = Path.home() / "Karaoke"
 
 
 def install(port):
     if sys.platform != "darwin":
-        sys.exit("Das Einrichten als App geht nur auf dem Mac.")
+        sys.exit("Dieser Weg geht nur auf dem Mac. Für Windows gibt es ein Installationsprogramm auf GitHub.")
     stop_running(port)
     uv = os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local/bin/uv")
     setup(uv, HOME, Path.home())
@@ -987,11 +1297,20 @@ def setup(uv, home, user):
     print("2/4 Prüfe die Installation ...", flush=True)
     run(python, "-c", "import torch, demucs.pretrained, stable_whisper, webview, soundfile, imageio_ffmpeg")
 
-    print("3/4 Lege die App an und übernehme Songs und Modelle ...", flush=True)
+    print("3/4 Lege die App an ...", flush=True)
     script = prog / "karaoke_studio.py"
     if script.resolve() != Path(__file__).resolve():
         shutil.copyfile(__file__, script)
-    write_app(python, script, prog / "protokoll.txt", home / "DJ Karaoke Studio.app")
+    write_app(home / "DJ Karaoke Studio.app", prog / "symbol.png")
+    print("4/4 Übernehme Songs und Modelle, räume alte Versionen auf ...", flush=True)
+    adopt(home, user)
+
+
+def adopt(home, user):
+    """Holt Songs und Modelle aus früheren Versionen in den gemeinsamen Ordner."""
+    songs, models = home / "Songs", home / "Modelle"
+    songs.mkdir(parents=True, exist_ok=True)
+    models.mkdir(exist_ok=True)
     earlier = [user / "CDJ Karaoke Studio", user / "Karaoke Studio"]      # frühere Namen
     left = 0
     for before in earlier:
@@ -1006,7 +1325,6 @@ def setup(uv, home, user):
             new.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(old, new)
 
-    print("4/4 Räume die alte Version auf ...", flush=True)
     shutil.rmtree(user / "Applications/Karaoke Studio.app", ignore_errors=True)
     shutil.rmtree(user / "Library/Application Support/Karaoke Studio", ignore_errors=True)
     for before in filter(Path.is_dir, earlier):
@@ -1018,10 +1336,11 @@ def setup(uv, home, user):
     if left:
         print(f"Hinweis: {left} Datei(en) gab es im neuen Ordner schon. Sie liegen noch im bisherigen Ordner.")
 
-
 def installed_app():
     """Pfad der eingerichteten App, None beim direkten Start aus einer Datei."""
     here = Path(__file__).resolve().parent
+    if os.name == "nt":
+        return here if here.name == "Programm" and (here / "python/pythonw.exe").is_file() else None
     app = here.parent / "DJ Karaoke Studio.app"
     return app if here.name == "Programm" and app.is_dir() else None
 
@@ -1060,9 +1379,10 @@ class Update:
         need = requirements(self.source)
         if need != requirements():
             log("Aktualisiere Bibliotheken ...")
-            uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-            r = subprocess.run([uv, "pip", "install", "--python", sys.executable, *need],
-                               capture_output=True, text=True)
+            own = Path(__file__).with_name("uv.exe" if os.name == "nt" else "uv")
+            uv = str(own) if own.is_file() else shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+            r = subprocess.run([uv, "pip", "install", "--break-system-packages", "--python", sys.executable, *need],
+                               capture_output=True, text=True, errors="replace", **QUIET)
             if r.returncode:
                 log(r.stderr)
                 raise ValueError("Die Bibliotheken ließen sich nicht aktualisieren. Details stehen im Status.")
@@ -1071,6 +1391,11 @@ class Update:
         shutil.copyfile(script, script.with_name("karaoke_studio_vorher.py"))
         new.replace(script)
         log(f"Version {self.version} installiert, starte neu.")
+        if os.name == "nt":
+            subprocess.Popen([sys.executable, str(script), "--neustart"], close_fds=True, cwd=str(script.parent),
+                             creationflags=0x00000008 | 0x00000200, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
         subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.3; done; sleep 1; open "$2"',
                           "sh", str(os.getpid()), str(installed_app())], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1093,9 +1418,21 @@ def move_into(src, dst):
     return left
 
 
-def write_app(python, script, logfile, app):
+LAUNCHER = """#!/bin/bash
+cd "$(dirname "$0")/../../../Programm" 2>/dev/null
+for PY in "$PWD/umgebung/bin/python" "$PWD/python/bin/python3"; do
+  if [ -x "$PY" ] && [ -f karaoke_studio.py ]; then
+    exec "$PY" -u "$PWD/karaoke_studio.py" >> "$PWD/protokoll.txt" 2>&1
+  fi
+done
+osascript -e 'display alert "DJ Karaoke Studio ist nicht vollständig" message "Die App muss im Ordner DJ Karaoke Studio liegen bleiben. Bitte installiere sie neu."'
+exit 1
+"""
+
+
+def write_app(app, picture):
     icon = base64.b64decode(ICON)
-    (script.parent / "symbol.png").write_bytes(icon)
+    picture.write_bytes(icon)
     (app / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
     (app / "Contents/Resources").mkdir(exist_ok=True)
     chunk = b"ic09" + struct.pack(">I", len(icon) + 8) + icon      # 512 x 512 Pixel
@@ -1108,23 +1445,26 @@ def write_app(python, script, logfile, app):
         "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
         # das Dock-Symbol meldet das Programmfenster selbst an, sonst gäbe es zwei
         "LSUIElement": True}))
-    q = shlex.quote
     start = app / "Contents/MacOS/start"
-    start.write_text(
-        "#!/bin/bash\n"
-        f"if [ ! -x {q(str(python))} ]; then\n"
-        "  osascript -e 'display alert \"DJ Karaoke Studio wurde verschoben\" message "
-        "\"Bitte leg den Ordner DJ Karaoke Studio zurück in deinen Benutzerordner oder richte die App neu ein.\"'\n"
-        "  exit 1\nfi\n"
-        f"exec {q(str(python))} -u {q(str(script))} >> {q(str(logfile))} 2>&1\n")
+    start.write_text(LAUNCHER)
     start.chmod(0o755)
     os.utime(app)
 
 
 # ---------- Fenster ----------
 def clipboard(text=None):
+    if os.name == "nt":
+        shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+        utf8 = "[Console]::InputEncoding=[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;"
+        if text is None:
+            r = subprocess.run([*shell, utf8 + "[Console]::Write((Get-Clipboard -Raw))"],
+                               capture_output=True, timeout=15, **QUIET)
+            return r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+        subprocess.run([*shell, utf8 + "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
+                       input=text.encode(), timeout=15, **QUIET)
+        return None
     if sys.platform != "darwin":
-        raise RuntimeError("Die Zwischenablage geht hier nur mit Cmd + V.")
+        raise RuntimeError("Die Zwischenablage geht hier nur mit der Tastatur.")
     env = {**os.environ, "LC_CTYPE": "UTF-8", "LC_ALL": "en_US.UTF-8"}
     if text is None:
         return subprocess.run(["pbpaste"], capture_output=True, env=env, timeout=5).stdout.decode("utf-8", "replace")
@@ -1145,8 +1485,12 @@ class Ui:
         if sys.platform == "darwin":
             from Foundation import NSBundle
             NSBundle.mainBundle().infoDictionary()["CFBundleName"] = "DJ Karaoke Studio"
-        icon = Path(__file__).with_name("symbol.png")
-        if not icon.is_file():
+        elif os.name == "nt":
+            import ctypes
+            # eigenes Symbol in der Taskleiste statt dem von Python
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("local.dj-karaoke.studio")
+        icon = Path(__file__).with_name("symbol.ico" if os.name == "nt" else "symbol.png")
+        if not icon.is_file() and os.name != "nt":
             icon = Path(tempfile.gettempdir()) / "karaoke-studio-symbol.png"
             icon.write_bytes(base64.b64decode(ICON))
         self.webview, self.url, self.active = webview, url, True
@@ -1154,7 +1498,7 @@ class Ui:
                                             background_color="#0f1216", text_select=True)
         self.window.events.closing += self.on_closing
         self.window.events.closed += self.quit
-        webview.start(icon=str(icon))
+        webview.start(icon=str(icon) if icon.is_file() else None)
         self.done.set()
 
     def on_closing(self):
@@ -1220,10 +1564,19 @@ class Ui:
     def stay_awake(self, on):
         # verhindert, dass der Bildschirm während der Anzeige dunkel wird
         if self.awake:
-            self.awake.terminate()
+            self.awake.terminate() if hasattr(self.awake, "terminate") else self.awake.set()
             self.awake = None
         if on and sys.platform == "darwin":
             self.awake = subprocess.Popen(["caffeinate", "-di", "-w", str(os.getpid())])
+        elif on and os.name == "nt":
+            self.awake = threading.Event()
+            threading.Thread(target=self.awake_windows, args=(self.awake,), daemon=True).start()
+
+    @staticmethod
+    def awake_windows(stop):
+        import ctypes
+        while not stop.wait(30):
+            ctypes.windll.kernel32.SetThreadExecutionState(0x1 | 0x2)      # System und Bildschirm wach halten
 
 
 def default_folder():
@@ -1234,6 +1587,12 @@ def default_folder():
 
 
 def main():
+    if sys.stdout is None or sys.stderr is None:
+        # pythonw unter Windows hat keine Ausgabe: alles ins Protokoll
+        sys.stdout = sys.stderr = open(Path(__file__).with_name("protokoll.txt"), "a", encoding="utf-8",
+                                       errors="replace", buffering=1)
+    for t, e in (("audio/wav", ".wav"), ("text/javascript", ".js"), ("image/png", ".png"), ("image/jpeg", ".jpg")):
+        mimetypes.add_type(t, e)
     p = argparse.ArgumentParser(description="DJ Karaoke Studio: Songs einlesen, Texte bearbeiten, Anzeige")
     p.add_argument("--installieren", action="store_true", help="als Mac-App einrichten")
     p.add_argument("--ordner", type=Path, default=default_folder())
@@ -1245,19 +1604,34 @@ def main():
         p.add_argument(name, type=Path, help=argparse.SUPPRESS)
     p.add_argument("--neu", help=argparse.SUPPRESS)
     p.add_argument("--sprache", help=argparse.SUPPRESS)
-    p.add_argument("--modell", default="turbo", help=argparse.SUPPRESS)
+    p.add_argument("--modell", help=argparse.SUPPRESS)
+    for name in ("--genau", "--chor", "--neustart", "--beenden", "--nach-installation"):
+        p.add_argument(name, action="store_true", help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.installieren:
         return install(a.port)
+    if a.beenden:
+        return stop_running(a.port)
+    if a.nach_installation:
+        return adopt(Path(__file__).resolve().parent.parent, Path.home())
     a.ordner = a.ordner.resolve()
     models = Path(__file__).resolve().parent.parent / "Modelle"
     if models.is_dir():
-        os.environ.update(XDG_CACHE_HOME=str(models), TORCH_HOME=str(models / "torch"))
+        os.environ.update(XDG_CACHE_HOME=str(models), TORCH_HOME=str(models / "torch"),
+                          HF_HOME=str(models / "huggingface"), HF_HUB_DISABLE_SYMLINKS_WARNING="1")
     a.ordner.mkdir(parents=True, exist_ok=True)
     if a.song or a.neu:
         return work(a)
 
     url = f"http://127.0.0.1:{a.port}/"
+    if a.neustart:
+        # nach einem Update warten, bis die alte Fassung beendet ist
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(url + "ping", timeout=1).close()
+            except OSError:
+                break
+            time.sleep(0.3)
     try:
         with urllib.request.urlopen(url + "ping", timeout=2) as r:
             if json.load(r).get("app") == "karaoke-studio":
@@ -1270,7 +1644,7 @@ def main():
     except (OSError, ValueError, AttributeError):
         pass
     lib, jobs, ui = Library(a.ordner), Jobs(a.ordner), Ui()
-    with tempfile.TemporaryDirectory(prefix="karaoke-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="karaoke-", ignore_cleanup_errors=True) as tmp:
         try:
             server = ThreadingHTTPServer(("127.0.0.1", a.port),
                                          make_handler(lib, jobs, Path(tmp), a.blt, a.port, ui))
@@ -1714,7 +2088,7 @@ main{display:flex;flex-direction:column;min-height:0;min-width:0}
 #wave{display:block;width:100%;height:150px;background:#0b0e12;touch-action:none;border-block:1px solid var(--line)}
 #bar{display:flex;gap:8px;align-items:center;padding:10px 20px;flex-wrap:wrap}
 #track{display:flex}#track button{border-radius:0;margin-left:-1px}
-#track button:first-child{border-radius:6px 0 0 6px;margin-left:0}#track button:last-child{border-radius:0 6px 6px 0}
+#track button:first-child{border-radius:6px 0 0 6px;margin-left:0}#track button.last{border-radius:0 6px 6px 0}
 #track button[aria-pressed=true]{background:#5a4a16;border-color:var(--hot);position:relative}
 #time{font-variant-numeric:tabular-nums;min-width:112px}
 #bar .gap{flex-basis:100%;height:0}
@@ -1741,6 +2115,7 @@ dialog h2{font-size:19px;margin-bottom:10px}
 dialog p,dialog li{color:var(--soft)}
 dialog ul{padding-left:18px;margin:8px 0;max-height:22vh;overflow:auto}
 dialog label{display:grid;gap:4px;margin-top:12px}
+dialog .tick{display:flex;gap:8px;align-items:center}dialog .hint{font-size:13px;margin-top:8px}
 dialog textarea{min-height:150px;resize:vertical}
 dialog .end{display:flex;justify-content:end;gap:8px;margin-top:18px}
 dialog dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px}
@@ -1794,7 +2169,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
     <canvas id="wave" aria-label="Zeitleiste mit Wörtern"></canvas>
     <div id="bar">
       <button id="play" class="main">Abspielen</button><span id="time"></span>
-      <span id="track" role="group" aria-label="Tonspur"><button data-t="original" aria-pressed="false">Original</button><button data-t="gesang" aria-pressed="true">Gesang</button><button data-t="musik" aria-pressed="false">Instrumental</button></span>
+      <span id="track" role="group" aria-label="Tonspur"><button data-t="original" aria-pressed="false">Original</button><button data-t="gesang" aria-pressed="true">Gesang</button><button data-t="musik" aria-pressed="false">Instrumental</button><button data-t="haupt" aria-pressed="false" hidden>Hauptstimme</button><button data-t="chor" aria-pressed="false" hidden>Chor</button></span>
       <button id="folder" title="Zeigt die Tonspuren dieses Songs im Finder">Ordner öffnen</button>
       <select id="speed" aria-label="Tempo"><option value="1">100 %</option><option value=".75">75 %</option><option value=".5">50 %</option></select>
       <select id="zoom" aria-label="Zoom"><option value="4">4 Sekunden</option><option value="8" selected>8 Sekunden</option><option value="16">16 Sekunden</option><option value="40">40 Sekunden</option></select>
@@ -1810,6 +2185,9 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
 <audio id="audio" preload="auto"></audio>
 <dialog id="dimport"><form method="dialog"><h2>Songs verarbeiten</h2><ul id="ifiles"></ul>
   <label>Sprache<select id="ilang"><option value="">automatisch erkennen</option><option value="de">Deutsch</option><option value="en">Englisch</option><option value="es">Spanisch</option><option value="fr">Französisch</option><option value="it">Italienisch</option><option value="tr">Türkisch</option></select></label>
+  <label>Genauigkeit<select id="iqual"><option value="">Schnell</option><option value="genau">Genau (dauert mehrfach so lange)</option></select></label>
+  <label class="tick"><input type="checkbox" id="ichor"> Hauptstimme vom Chor trennen</label>
+  <p class="hint">Beim ersten Mal lädt „Genau“ etwa 5 GB Modelle, die Chor-Trennung etwa 2 GB.</p>
   <label id="itextl">Text einfügen (optional, macht das Ergebnis genauer)<textarea id="itext" placeholder="Eine Zeile pro Karaoke-Zeile"></textarea></label>
   <div class="end"><button value="no">Abbrechen</button><button value="yes" class="main">Verarbeiten</button></div></form></dialog>
 <dialog id="dcmp"><h2>Mit Originaltext vergleichen</h2>
@@ -1821,13 +2199,20 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
 <dialog id="dstat"><h2>Status</h2><dl id="slist"></dl><pre id="log" tabindex="0" aria-label="Protokoll"></pre>
   <div class="end"><button id="update" hidden>Nach Updates suchen</button><button id="scopy">Bericht kopieren</button><button id="sclose" class="main">Schließen</button></div></dialog>
 <dialog id="dask"><form method="dialog"><h2 id="askh"></h2><p id="askp"></p><div class="end"><button value="no">Abbrechen</button><button value="yes" class="main" id="asky"></button></div></form></dialog>
+<dialog id="dre"><form method="dialog"><h2>Zeiten neu berechnen</h2>
+  <p>Alle Zeiten werden automatisch an deinen Text angepasst. Von Hand gesetzte Zeiten werden ersetzt, „Rückgängig“ holt sie zurück.</p>
+  <label>Genauigkeit<select id="rqual"><option value="">Schnell</option><option value="genau">Genau (dauert mehrfach so lange)</option></select></label>
+  <label class="tick"><input type="checkbox" id="rchor"> Hauptstimme vom Chor trennen</label>
+  <p class="hint">„Genau“ trennt auch Gesang und Musik noch einmal besser, falls das noch nicht geschehen ist.</p>
+  <div class="end"><button value="no">Abbrechen</button><button value="yes" class="main">Neu berechnen</button></div></form></dialog>
 <dialog id="dhelp"><form method="dialog"><h2>So bearbeitest du</h2><dl>
   <dt>Wort ändern</dt><dd>In die Zeile klicken und tippen. Die Zeiten der übrigen Wörter bleiben.</dd>
   <dt>Enter</dt><dd>Teilt die Zeile an der Schreibmarke. Am Zeilenende entsteht eine neue Zeile.</dd>
   <dt>Rücktaste</dt><dd>Am Zeilenanfang: verbindet mit der Zeile davor.</dd>
   <dt>Zeitleiste</dt><dd>Wort ziehen verschiebt es, am Rand ziehen ändert Anfang oder Ende. Klick in die Wellenform springt dorthin, Scrollen blättert.</dd>
   <dt>Leertaste</dt><dd>Abspielen und Pause (wenn kein Textfeld aktiv ist).</dd>
-  <dt>O, G, I</dt><dd>Schaltet auch während der Wiedergabe zwischen Original, Gesang und Instrumental um.</dd>
+  <dt>O, G, I, H, C</dt><dd>Schaltet auch während der Wiedergabe um: Original, Gesang, Instrumental, Hauptstimme, Chor.</dd>
+  <dt>Genau</dt><dd>Größeres Sprachmodell, sauberere Trennung und lautgenaue Wortanfänge (Deutsch, Englisch, Französisch, Spanisch, Italienisch).</dd>
   <dt>Einklopfen</dt><dd>Startet 2 Sekunden vor der markierten Zeile. Tempo 75 % macht es leichter.</dd>
   <dt>Vergleichen</dt><dd>Originaltext einfügen: Du siehst Zeile für Zeile, was abweicht, und übernimmst nur, was stimmt.</dd>
   <dt>Zeit prüfen</dt><dd>Steht an Zeilen, die im Gesang nicht sicher wiedergefunden wurden. Kurz anhören und bei Bedarf einklopfen.</dd>
@@ -1881,10 +2266,11 @@ async function openSong(id, keepUndo) {
   cur = structuredClone(s); sel = 0;
   $("empty").hidden = true; $("editor").hidden = false; $("saved").textContent = "";
   if (!same) {
-    audio.pause(); setTrack(0); start = 0; peaks = [];
+    audio.pause(); start = 0; peaks = []; if (!cur.tracks.includes(track)) track = "gesang";
+    $("track").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === track)); setTrack(0);
     api("/peaks?id=" + encodeURIComponent(id)).then(p => { if (cur && cur.id === id) { peaks = p; if (document.activeElement?.closest("#lines") == null && !tap && !drag) render(); } }).catch(() => {});
   }
-  render(); listSongs(); lockUI();
+  showTracks(); render(); listSongs(); lockUI();
 }
 let track = "gesang", pending = null;
 function setTrack(t, play = false) {
@@ -1900,8 +2286,13 @@ function setTrack(t, play = false) {
     pending = null; oops(new Error("Diese Tonspur fehlt im Ordner des Songs."));
   };
 }
+function showTracks() {
+  const all = [...$("track").children]; all.forEach(b => { b.hidden = !cur.tracks.includes(b.dataset.t); b.classList.remove("last"); });
+  all.filter(b => !b.hidden).at(-1)?.classList.add("last");
+  if (!cur.tracks.includes(track)) chooseTrack("gesang");
+}
 function chooseTrack(t) {
-  if (t === track) return;
+  if (t === track || (cur && !cur.tracks.includes(t))) return;
   track = t; $("track").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === t));
   if (cur) setTrack(pending ? pending.t : audio.currentTime, pending ? pending.play : !audio.paused);
 }
@@ -2234,8 +2625,8 @@ addEventListener("keydown", e => {
     if (field && e.target.closest("#lines") && e.target.value !== text(cur.lines[sel] || [])) return;
     if (busy()) return;
     e.preventDefault(); e.shiftKey ? step(redo, undo) : step(undo, redo);
-  } else if (/^[ogi]$/i.test(e.key) && !field && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    e.preventDefault(); chooseTrack({o: "original", g: "gesang", i: "musik"}[e.key.toLowerCase()]);
+  } else if (/^[ogihc]$/i.test(e.key) && !field && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault(); chooseTrack({o: "original", g: "gesang", i: "musik", h: "haupt", c: "chor"}[e.key.toLowerCase()]);
   } else if (e.code === "Space" && !field && e.target.tagName !== "BUTTON") { e.preventDefault(); toggle(); }
 });
 function frame() {
@@ -2403,13 +2794,13 @@ $("creplace").onclick = async () => {
   try {
     const ref = refLines(), d = cur.duration / ref.length;
     change(() => { cur.lines = ref.map((l, i) => l.map((w, k) => ({w, s: r2(d * (i + k / l.length)), e: r2(d * (i + (k + 1) / l.length))}))); });
-    cmpDirty = false; $("dcmp").close(); await flush(); await post("/realign", {id: cur.id}); await pollJobs(true);
+    cmpDirty = false; $("dcmp").close(); await flush(); await post("/realign", {id: cur.id, ...cur.mode}); await pollJobs(true);
   } catch (e) { oops(e); }
 };
 $("cclose").onclick = () => $("dcmp").close();
 $("dcmp").onclose = async () => {
   partEnd = null; audio.pause(); if (refTimer) saveRef().catch(oops);
-  if (cmpDirty) { cmpDirty = false; if (await ask("Zeiten neu berechnen?", "Du hast Wörter geändert. Die Zeiten lassen sich jetzt automatisch genau an den neuen Text anpassen. Von Hand gesetzte Zeiten werden dabei ersetzt.", "Neu berechnen")) startRealign(); }
+  if (cmpDirty) { cmpDirty = false; askRealign(); }
 };
 
 // ---------- Import und Aufträge ----------
@@ -2438,26 +2829,27 @@ addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").classList.remove("over"); if (!document.querySelector("dialog[open]")) pick(e.dataTransfer.files); });
 $("dimport").onclose = async () => {
   if ($("dimport").returnValue !== "yes") return;
-  const text = files.length === 1 ? $("itext").value : "", language = $("ilang").value;
+  const text = files.length === 1 ? $("itext").value : "", language = $("ilang").value, mode = {genau: !!$("iqual").value, chor: $("ichor").checked};
   try {
     for (const f of files) {
       const {token} = f.token ? f : await api("/upload?name=" + encodeURIComponent(f.name), {method: "PUT", body: f});
-      await post("/import", {token, text, language}); await pollJobs(true);
+      await post("/import", {token, text, language, ...mode}); await pollJobs(true);
     }
   } catch (e) { oops(e); }
 };
-$("realign").onclick = async () => {
-  if (!cur.lines.length) return;
-  if (!await ask("Zeiten neu berechnen?", "Alle Zeiten werden automatisch an deinen Text angepasst. Von Hand gesetzte Zeiten werden ersetzt.", "Neu berechnen")) return;
-  startRealign();
-};
-async function startRealign() {
-  try { await flush(); undo.push(snap()); await post("/realign", {id: cur.id}); await pollJobs(true); } catch (e) { oops(e); }
+$("realign").onclick = () => { if (cur.lines.length) askRealign(); };
+function askRealign() {
+  $("rqual").value = cur.mode.genau ? "genau" : ""; $("rchor").checked = !!cur.mode.chor;
+  $("dre").returnValue = "no"; $("dre").showModal();
+}
+$("dre").onclose = () => { if ($("dre").returnValue === "yes") startRealign({genau: !!$("rqual").value, chor: $("rchor").checked}); };
+async function startRealign(mode) {
+  try { await flush(); undo.push(snap()); await post("/realign", {id: cur.id, ...mode}); await pollJobs(true); } catch (e) { oops(e); }
 }
 $("del").onclick = async () => {
   if (!await ask("Song löschen?", `„${cur.title}“ wird in den Ordner „_Papierkorb“ in deinem Karaoke-Ordner verschoben.`, "Löschen")) return;
   try {
-    await flush(); await post("/delete", {id: cur.id}); audio.pause(); audio.removeAttribute("src"); cur = null;
+    await flush(); audio.pause(); pending = null; audio.onerror = null; audio.removeAttribute("src"); audio.load(); await post("/delete", {id: cur.id}); cur = null;
     $("editor").hidden = true; $("empty").hidden = false; await loadSongs();
   } catch (e) { oops(e); }
 };

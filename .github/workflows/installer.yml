@@ -1,0 +1,76 @@
+# Baut und prüft die Installationsprogramme für Mac und Windows.
+# Bei einer Versionsmarke (v3.0 usw.) werden sie als Veröffentlichung hochgeladen.
+name: Installer
+on:
+  push: {tags: ["v*"], branches: [installer-test]}
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Bauen
+        run: bash installer/mac/bauen.sh "$PWD/fertig" && ls -lh fertig
+      - name: Installieren
+        run: installer -pkg fertig/*.pkg -target CurrentUserHomeDirectory -verbose && ls "$HOME/DJ Karaoke Studio"
+      - name: Prüfen
+        run: |
+          H="$HOME/DJ Karaoke Studio"; open "$H/DJ Karaoke Studio.app"; sleep 25
+          mkdir -p bilder; screencapture -x bilder/mac.png || true
+          "$H/Programm/python/bin/python3" installer/pruefen.py "$H" probe
+      - name: Protokoll
+        if: always()
+        run: tail -100 "$HOME/DJ Karaoke Studio/Programm/protokoll.txt" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: mac, path: "fertig/*.pkg\nbilder"}
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Bauen
+        shell: pwsh
+        run: ./installer/windows/bauen.ps1 "$pwd\fertig"
+      - name: Installieren
+        shell: pwsh
+        run: |
+          $p = Start-Process (Get-Item fertig\*.exe) "/VERYSILENT /SUPPRESSMSGBOXES /LOG=setup.log" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content setup.log -Tail 50; exit 1 }
+          Get-ChildItem "$env:USERPROFILE\DJ Karaoke Studio"
+      - name: Prüfen
+        shell: pwsh
+        run: |
+          $h = "$env:USERPROFILE\DJ Karaoke Studio"; $env:PYTHONUTF8 = 1
+          Start-Process "$h\Programm\python\pythonw.exe" "`"$h\Programm\karaoke_studio.py`"" -WorkingDirectory "$h\Programm"
+          Start-Sleep 30
+          New-Item -ItemType Directory -Force bilder | Out-Null
+          Add-Type -A System.Windows.Forms, System.Drawing
+          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object Drawing.Bitmap $b.Width, $b.Height
+          [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save("$pwd\bilder\windows.png")
+          & "$h\Programm\python\python.exe" installer\pruefen.py $h probe
+          exit $LASTEXITCODE
+      - name: Deinstallieren
+        shell: pwsh
+        run: |
+          $h = "$env:USERPROFILE\DJ Karaoke Studio"
+          Start-Process "$h\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES" -Wait; Start-Sleep 5
+          if (Test-Path "$h\Programm") { Write-Error "Programm noch da" }
+          if (-not (Test-Path "$h\Songs\*.json")) { Write-Error "Songs weg" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: windows, path: "fertig/*.exe\nbilder"}
+  veroeffentlichen:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions: {contents: write}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {merge-multiple: true, path: fertig}
+      - run: gh release create "$GITHUB_REF_NAME" $(find fertig -name '*.pkg' -o -name '*.exe') --title "DJ Karaoke Studio ${GITHUB_REF_NAME#v}" --generate-notes
+        env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}

@@ -1,0 +1,5 @@
+DJ Karaoke Studio will be installed in the folder "DJ Karaoke Studio" in your home folder. Everything is kept there: the program, your songs and the AI models.
+
+If you already have an older version, your songs, lyrics and models are kept.
+
+With the first song, the program downloads the AI models from the internet (about 2 GB, plus about 5 GB for the accurate mode "Genau").

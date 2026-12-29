@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>DJ Karaoke Studio</title>
+  <!-- nur für den angemeldeten Benutzer, ohne Administratorrechte -->
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <welcome file="willkommen.txt" mime-type="text/plain"/>
+  <conclusion file="fertig.txt" mime-type="text/plain"/>
+  <choices-outline><line choice="alles"/></choices-outline>
+  <choice id="alles" title="DJ Karaoke Studio"><pkg-ref id="local.dj-karaoke.studio"/></choice>
+  <pkg-ref id="local.dj-karaoke.studio" version="@VERSION@">programm.pkg</pkg-ref>
+</installer-gui-script>

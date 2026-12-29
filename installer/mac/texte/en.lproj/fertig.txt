@@ -1,0 +1,3 @@
+Done. The folder "DJ Karaoke Studio" has been opened. Double-click "DJ Karaoke Studio" there to start. You can also drag the app to the Dock.
+
+To remove the program, open "DJ Karaoke Studio deinstallieren" in the same folder.

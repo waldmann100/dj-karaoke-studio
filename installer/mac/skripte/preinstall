@@ -1,0 +1,6 @@
+#!/bin/bash
+# Laufendes Programm beenden, alte Programmdateien entfernen. Songs und Modelle bleiben.
+H="$2/DJ Karaoke Studio"; P="$H/Programm"
+curl -s -m 3 -X POST -d '{}' http://127.0.0.1:8766/quit >/dev/null 2>&1 && sleep 3
+rm -rf "$P/umgebung" "$P/python" "$H/DJ Karaoke Studio.app" "$H/DJ Karaoke Studio deinstallieren.app"
+exit 0
