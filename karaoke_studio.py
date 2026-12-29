@@ -1,0 +1,2443 @@
+# /// script
+# requires-python = "==3.11.*"
+# dependencies = [
+#   "torch>=2.4,<2.9",
+#   "torchaudio>=2.4,<2.9",
+#   "numpy<2.3",
+#   "demucs==4.0.1",
+#   "stable-ts==2.19.1",
+#   "soundfile",
+#   "imageio-ffmpeg",
+#   "mutagen",
+#   "pywebview>=6.2,<7",
+# ]
+# ///
+"""DJ Karaoke Studio: Songs einlesen, Texte und Zeiten bearbeiten, Beamer-Anzeige.
+
+  uv run karaoke_studio.py --installieren    als App auf dem Mac einrichten
+  uv run karaoke_studio.py                   direkt starten
+"""
+import argparse
+import base64
+import collections
+import csv
+import json
+import mimetypes
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.request
+import wave
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
+
+RATE = 44100
+
+
+def ffmpeg_setup(tmp):
+    """Stellt das mitgelieferte ffmpeg unter dem Namen 'ffmpeg' bereit."""
+    import imageio_ffmpeg
+    link = Path(tmp) / "ffmpeg"
+    link.symlink_to(imageio_ffmpeg.get_ffmpeg_exe())
+    os.environ["PATH"] = f"{tmp}{os.pathsep}{os.environ['PATH']}"
+
+
+def decode(src, dst, rate, channels):
+    r = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0",
+         "-ac", str(channels), "-ar", str(rate), str(dst)],
+        capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"Die Audiodatei lässt sich nicht lesen:\n{r.stderr.strip()}")
+
+
+def read_tags(path):
+    """Titel und Interpret; ohne Titel zählt wie in rekordbox der Dateiname."""
+    from mutagen import File
+    title = artist = ""
+    try:
+        tags = File(path).tags or {}
+        def first(*keys):
+            for k in keys:
+                if k in tags:
+                    v = tags[k]
+                    v = getattr(v, "text", v)
+                    return str(v[0] if isinstance(v, (list, tuple)) else v).strip()
+            return ""
+        title = first("TIT2", "title", "\xa9nam")
+        artist = first("TPE1", "artist", "\xa9ART")
+    except Exception:
+        pass
+    return title or Path(path).stem, artist
+
+
+def separate(wav_path):
+    """Trennt Gesang und Musik. Liefert (gesang, musik) als [kanal, sample]."""
+    import soundfile as sf
+    import torch
+    from demucs.apply import apply_model
+    from demucs.pretrained import get_model
+
+    data, _ = sf.read(wav_path, dtype="float32", always_2d=True)
+    mix = torch.from_numpy(data.T.copy())
+    model = get_model("htdemucs")
+    model.eval()
+    mean, std = mix.mean(), mix.std() + 1e-8
+    x = ((mix - mean) / std)[None]
+
+    devices = (["mps"] if torch.backends.mps.is_available() else []) + ["cpu"]
+    for dev in devices:
+        try:
+            with torch.no_grad():
+                out = apply_model(model, x, device=dev, progress=True)[0]
+            break
+        except Exception as e:
+            if dev == "cpu":
+                raise
+            print(f"  Grafikchip nicht nutzbar ({type(e).__name__}), nehme die CPU ...")
+    vocals = out[model.sources.index("vocals")].cpu() * std + mean
+    return vocals, mix - vocals
+
+
+def recognise(vocal_wav, text, language, model_name):
+    import stable_whisper
+    import soundfile as sf
+    import whisper
+
+    audio, _ = sf.read(vocal_wav, dtype="float32")
+    model = stable_whisper.load_model(model_name, device="cpu")
+    if not language:
+        # Sprache an der lautesten 30-Sekunden-Stelle bestimmen, nicht am Intro
+        size = 30 * 16000
+        starts = range(0, max(1, len(audio) - size + 1), size // 2)
+        best = max(starts, key=lambda s: float((audio[s:s + size] ** 2).sum()))
+        mel = whisper.log_mel_spectrogram(
+            whisper.pad_or_trim(audio[best:best + size]), model.dims.n_mels)
+        _, probs = whisper.detect_language(model, mel)
+        language = max(probs, key=probs.get)
+        print(f"  Erkannte Sprache: {language}")
+
+    if text:
+        result = model.align(audio, text, language=language, original_split=True)
+    else:
+        result = model.transcribe(audio, language=language, fp16=False,
+                                  condition_on_previous_text=False)
+        if result is not None:
+            result.split_by_length(max_chars=38)
+    if result is None or not result.segments:
+        sys.exit("Es wurde kein Gesang erkannt.")
+
+    lines = []
+    for seg in result.segments:
+        words = []
+        for w in seg.words:
+            word = w.word.strip()
+            if not word:
+                continue
+            # Bruchstücke ohne Leerzeichen davor gehören zum vorigen Wort
+            # (außer in Schriften ohne Wortabstände wie Japanisch oder Thai)
+            if words and not w.word[0].isspace() and ord(word[0]) < 0x0E00 and ord(words[-1]["w"][-1]) < 0x0E00:
+                words[-1]["w"] += word
+                words[-1]["e"] = round(float(w.end), 2)
+            else:
+                words.append({"w": word, "s": round(float(w.start), 2), "e": round(float(w.end), 2)})
+        if words:
+            lines.append(words)
+    return lines, language
+
+
+def stamp(t):
+    cs = round(t * 100)
+    return f"{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def write_outputs(base, title, artist, language, duration, lines):
+    def path(ext):
+        return base.with_name(base.name + ext)
+
+    # erst fertig schreiben, dann austauschen: die Anzeige liest nie halbe Dateien
+    part = path(".json.neu")
+    part.write_text(json.dumps(
+        {"title": title, "artist": artist, "language": language,
+         "duration": round(duration, 2), "lines": lines},
+        ensure_ascii=False, indent=1), encoding="utf-8")
+    part.replace(path(".json"))
+
+    lrc = [f"[ti:{title}]", f"[ar:{artist}]"]
+    for ws in lines:
+        lrc.append(f"[{stamp(ws[0]['s'])}]" +
+                   " ".join(f"<{stamp(w['s'])}>{w['w']}" for w in ws) +
+                   f" <{stamp(ws[-1]['e'])}>")
+    path(".lrc").write_text("\n".join(lrc) + "\n", encoding="utf-8")
+
+    with path(".csv").open("w", newline="", encoding="utf-8-sig") as f:
+        out = csv.writer(f, delimiter=";")
+        out.writerow(["Start", "Ende", "Wort", "Zeile"])
+        for n, ws in enumerate(lines, 1):
+            for w in ws:
+                out.writerow([f"{w['s']:.2f}", f"{w['e']:.2f}", w["w"], n])
+
+    path(".txt").write_text(
+        "\n".join(" ".join(w["w"] for w in ws) for ws in lines) + "\n", encoding="utf-8")
+
+
+# ---------- Verarbeitung (läuft als eigener Prozess) ----------
+def work(a):
+    """Einen Song einlesen oder (mit --neu) nur die Zeiten neu berechnen."""
+    text = a.text.read_text(encoding="utf-8") if a.text else None
+    if text:
+        text = "\n".join(l.strip() for l in text.splitlines() if l.strip())
+    with tempfile.TemporaryDirectory() as tmp:
+        ffmpeg_setup(tmp)
+        if a.neu:
+            base = a.ordner / a.neu
+            old = json.loads(base.with_name(base.name + ".json").read_text(encoding="utf-8"))
+            title, artist, duration = old["title"], old.get("artist", ""), old["duration"]
+            text = "\n".join(" ".join(w["w"] for w in l) for l in old["lines"] if l)
+            language = old.get("language")
+            vocal_file = base.with_name(base.name + " (Gesang).wav")
+        else:
+            import soundfile as sf
+            title, artist = read_tags(a.song)
+            language = a.sprache
+            name = re.sub(r'[/\\:*?"<>|]', "_", f"{artist} - {title}" if artist else title).strip(". ")[:150] or "Song"
+            base = a.ordner / name
+            if base.with_name(name + ".json").exists():
+                sys.exit("Dieser Song ist schon in der Liste. Lösche ihn dort, um ihn neu zu verarbeiten.")
+            vocal_file = a.ordner / f"{name} (Gesang).wav"
+            print("STUFE Trenne Gesang und Musik", flush=True)
+            full = Path(tmp) / "mix.wav"
+            decode(a.song, full, RATE, 2)
+            duration = sf.info(full).duration
+            vocals, inst = separate(full)
+            for f, d in ((vocal_file, vocals), (a.ordner / f"{name} (Instrumental).wav", inst)):
+                sf.write(f, d.clamp(-1, 1).numpy().T, RATE, subtype="PCM_16")
+        print("STUFE " + ("Passe Zeiten an" if text else "Erkenne Text"), flush=True)
+        mono = Path(tmp) / "vocals16k.wav"
+        decode(vocal_file, mono, 16000, 1)
+        lines, language = recognise(mono, text, language, a.modell)
+    write_outputs(base, title, artist, language, duration, lines)
+    print("SONG " + base.name, flush=True)
+
+
+VERSION = "2.5"
+REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
+LOG = collections.deque(maxlen=200)
+
+
+def log(msg):
+    for line in str(msg).rstrip().splitlines():
+        LOG.append(f"{time.strftime('%H:%M:%S')}  {line}")
+    print(msg, flush=True)
+
+
+def cpu_load(pid):
+    """Prozessorlast in Prozent, None wenn nicht messbar."""
+    try:
+        r = subprocess.run(["ps", "-o", "%cpu=", "-p", str(pid)], capture_output=True, text=True, timeout=3)
+        return float(r.stdout.strip().replace(",", "."))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class Jobs:
+    def __init__(self, folder):
+        self.folder, self.items, self.lock = folder, [], threading.Condition()
+        self.next_id, self.proc = 1, None
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def add(self, name, args, song=None, cleanup=None):
+        with self.lock:
+            if song and self.busy(song):
+                raise ValueError("Dieser Song wird gerade schon verarbeitet.")
+            self.items.append({"id": self.next_id, "name": name, "state": "wartet", "message": "Wartet",
+                               "percent": None, "song": song, "_args": args, "_cleanup": cleanup})
+            self.next_id += 1
+            self.lock.notify_all()
+
+    def busy(self, song):
+        return any(j["song"] == song and j["state"] in ("wartet", "läuft") for j in self.items)
+
+    def public(self):
+        with self.lock:
+            out = []
+            for j in self.items:
+                d = {k: v for k, v in j.items() if k[0] != "_"}
+                if j["state"] == "läuft" and self.proc:
+                    now = time.monotonic()
+                    d["seconds"] = int(now - j["_start"])
+                    quiet = now - j["_seen"]
+                    if quiet > 45:
+                        # lange keine Meldung: rechnet der Prozess noch?
+                        if now - j["_checked"] > 5:
+                            j["_checked"] = now
+                            load = cpu_load(self.proc.pid)
+                            if load is None or load > 3:
+                                j["_busy"] = now
+                        if now - max(j["_busy"], j["_seen"]) > 90:
+                            d["stuck"] = True
+                            d["message"] = "Hängt vermutlich. Abbrechen und neu versuchen"
+                        else:
+                            d["message"] += ", rechnet noch"
+                out.append(d)
+            return out
+
+    def remove(self, jid):
+        with self.lock:
+            for j in list(self.items):
+                if j["id"] == jid:
+                    if j["state"] == "läuft":
+                        j["state"] = "abbruch"
+                        if self.proc:
+                            self.proc.terminate()
+                    elif j["_cleanup"]:
+                        shutil.rmtree(j["_cleanup"], ignore_errors=True)
+                    self.items.remove(j)
+
+    def stop(self):
+        with self.lock:
+            for j in list(self.items):
+                if j["state"] == "wartet":
+                    self.items.remove(j)
+            if self.proc:
+                self.proc.terminate()
+
+    def run(self):
+        while True:
+            try:
+                self.step()
+            except Exception:
+                # ein kaputter Auftrag darf die Warteschlange nicht anhalten
+                log(traceback.format_exc())
+                with self.lock:
+                    self.proc = None
+                    for j in self.items:
+                        if j["state"] == "läuft":
+                            j.update(state="fehler", message="Unerwarteter Fehler, siehe Status")
+
+    def step(self):
+        while True:
+            with self.lock:
+                job = next((j for j in self.items if j["state"] == "wartet"), None)
+                if not job:
+                    self.lock.wait()
+                    continue
+                now = time.monotonic()
+                job.update(state="läuft", message="Startet", _start=now, _seen=now, _checked=0, _busy=now)
+                log(f"Verarbeite: {job['name']}")
+                self.proc = subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__), "--ordner", str(self.folder), *job["_args"]],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "COLUMNS": "80"})
+            stage, tail, buf = "Startet", [], b""
+            while True:
+                chunk = self.proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                job["_seen"] = time.monotonic()
+                *parts, buf = re.split(rb"[\r\n]", buf + chunk)
+                for raw in parts:
+                    s = raw.decode("utf-8", "replace").strip()
+                    if s.startswith("STUFE "):
+                        stage = s[6:]
+                        job.update(message=stage, percent=None)
+                    elif s.startswith("SONG "):
+                        job["song"] = s[5:]
+                    elif m := re.search(r"(\d+)%\|", s):
+                        load = "B/s" in s
+                        job.update(message="Lade Modell (nur beim ersten Mal)" if load else stage,
+                                   percent=int(m[1]))
+                    elif s:
+                        tail = (tail + [s])[-25:]
+            if buf.strip():
+                tail.append(buf.decode("utf-8", "replace").strip())
+            code = self.proc.wait()
+            with self.lock:
+                self.proc = None
+                if code == 0:
+                    job.update(state="fertig", message="Fertig", percent=100)
+                    log(f"Fertig: {job['name']}")
+                elif job["state"] != "abbruch":
+                    log("\n".join(tail))
+                    job.update(state="fehler", message=(tail or ["Unbekannter Fehler"])[-1][:300])
+            if job["_cleanup"]:
+                shutil.rmtree(job["_cleanup"], ignore_errors=True)
+
+
+# ---------- Songs ----------
+SUFFIXES = (".json", ".lrc", ".csv", ".txt", " (Gesang).wav", " (Instrumental).wav", " (Original).txt")
+
+
+class Library:
+    def __init__(self, folder):
+        self.folder, self.cache, self.lock = folder, {}, threading.RLock()
+        self.settings = folder / "anzeige-einstellungen.cfg"
+
+    def path(self, sid, suffix):
+        return self.folder / f"{sid}{suffix}"
+
+    def songs(self):
+        with self.lock:
+            out = []
+            for p in self.folder.glob("*.json"):
+                try:
+                    stamp = p.stat().st_mtime_ns
+                    if self.cache.get(p, (None,))[0] != stamp:
+                        d = json.loads(p.read_text(encoding="utf-8"))
+                        self.cache[p] = (stamp, {
+                            "id": p.stem, "title": d["title"], "artist": d.get("artist") or "",
+                            "duration": d["duration"], "language": d.get("language") or "",
+                            "lines": sorted((l for l in d["lines"] if l), key=lambda l: l[0]["s"])})
+                    out.append(self.cache[p][1])
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    if f"Übersprungen: {p.name}" not in "\n".join(LOG):
+                        log(f"Übersprungen: {p.name} ({e})")
+            return sorted(out, key=lambda s: s["title"].lower())
+
+    def get(self, sid):
+        return next((s for s in self.songs() if s["id"] == sid), None)
+
+    def save(self, d):
+        with self.lock:
+            old = self.get(d["id"])
+            if not old:
+                raise ValueError("Diesen Song gibt es nicht mehr.")
+            lines = []
+            for line in d["lines"]:
+                words = [{"w": " ".join(str(w["w"]).split()), "s": round(float(w["s"]), 2),
+                          "e": round(float(w["e"]), 2)} for w in line]
+                words = [w for w in words if w["w"]]
+                if any(not 0 <= w["s"] <= w["e"] < 1e5 for w in words):
+                    raise ValueError("Ungültige Zeitangabe.")
+                if words:
+                    lines.append(words)
+            write_outputs(self.path(d["id"], ""), str(d["title"]).strip() or old["title"],
+                          str(d["artist"]).strip(), old["language"], old["duration"], lines)
+
+    def delete(self, sid):
+        with self.lock:
+            if not self.get(sid):
+                raise ValueError("Diesen Song gibt es nicht mehr.")
+            trash = self.folder / "_Papierkorb" / time.strftime("%Y-%m-%d %H-%M-%S")
+            trash.mkdir(parents=True, exist_ok=True)
+            for s in SUFFIXES:
+                if self.path(sid, s).exists():
+                    shutil.move(self.path(sid, s), trash / f"{sid}{s}")
+
+    def peaks(self, sid):
+        """100 Pegelwerte pro Sekunde (0-255) aus der Gesangsspur."""
+        import numpy as np
+        with wave.open(str(self.path(sid, " (Gesang).wav"))) as w:
+            rate, ch = w.getframerate(), w.getnchannels()
+            x = np.abs(np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.int32))
+        step = rate // 100 * ch
+        x = x[:len(x) // step * step].reshape(-1, step).max(1)
+        return (x * 255 // max(1, int(x.max(initial=1)))).tolist()
+
+    def background(self):
+        for ext in ("jpg", "jpeg", "png"):
+            p = self.folder / f"hintergrund.{ext}"
+            if p.is_file():
+                return p
+        return None
+
+    def offset(self):
+        try:
+            return float(json.loads(self.settings.read_text()))
+        except (OSError, ValueError, TypeError):
+            return 0.0
+
+
+# ---------- Webserver ----------
+def make_handler(lib, jobs, uploads, blt_url, port, ui):
+    started = time.monotonic()
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, body, ctype="application/json", code=200, extra=()):
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def fail(self, msg, code=400):
+            self.close_connection = True
+            self.reply(msg.encode(), "text/plain; charset=utf-8", code, [("Connection", "close")])
+
+        def send_file(self, path):
+            size = path.stat().st_size
+            start, end, code = 0, size - 1, 200
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes=") and "," not in rng:
+                a, _, b = rng[6:].partition("-")
+                try:
+                    if a:
+                        start, end = int(a), min(int(b), size - 1) if b else size - 1
+                    else:
+                        start = max(0, size - int(b))
+                    code = 206
+                except ValueError:
+                    pass
+            if start > end:
+                return self.reply(b"", code=416, extra=[("Content-Range", f"bytes */{size}")])
+            self.send_response(code)
+            self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with path.open("rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(1 << 16, left))
+                    if not chunk:
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+
+        def guarded(self, fn):
+            try:
+                # andere Webseiten dürfen diesen lokalen Server nicht benutzen
+                origin = self.headers.get("Origin")
+                if self.headers.get("Host") not in hosts or (
+                        origin and urlparse(origin).netloc not in hosts):
+                    return self.fail("Nicht erlaubt.", 403)
+                fn(urlparse(self.path))
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+                log(f"{self.command} {self.path.split('?')[0]}: {type(e).__name__}: {e}")
+                self.fail(str(e) or "Das hat nicht geklappt.")
+
+        def do_GET(self):
+            self.guarded(self.get)
+
+        def do_POST(self):
+            self.guarded(self.post)
+
+        def do_PUT(self):
+            self.guarded(self.put)
+
+        def get(self, url):
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            html = "text/html; charset=utf-8"
+            if url.path == "/":
+                return self.reply(STUDIO.encode(), html)
+            if url.path == "/anzeige":
+                return self.reply(DISPLAY.encode(), html)
+            if url.path == "/shared.js":
+                return self.reply(SHARED.replace("NATIVE = false", f"NATIVE = {str(ui.active).lower()}", 1).encode(), "text/javascript; charset=utf-8")
+            if url.path == "/ping":
+                return self.reply({"app": "karaoke-studio"})
+            if url.path == "/status":
+                return self.reply({"version": VERSION, "uptime": int(time.monotonic() - started),
+                                   "songs": len(lib.songs()), "folder": str(lib.folder),
+                                   "free": round(shutil.disk_usage(lib.folder).free / 1e9),
+                                   "updates": bool(REPO) and installed_app() is not None,
+                                   "log": "\n".join(LOG)})
+            if url.path == "/state":
+                try:
+                    with urllib.request.urlopen(blt_url, timeout=2) as r:
+                        return self.reply(r.read())
+                except OSError:
+                    return self.reply({}, code=502)
+            if url.path == "/songs":
+                bg = lib.background()
+                return self.reply({"songs": lib.songs(), "offset": lib.offset(),
+                                   "background": bg.stat().st_mtime_ns // 1000000 if bg else 0})
+            if url.path == "/jobs":
+                return self.reply(jobs.public())
+            if url.path == "/reference" and lib.get(q.get("id")):
+                p = lib.path(q["id"], " (Original).txt")
+                return self.reply({"text": p.read_text(encoding="utf-8") if p.is_file() else ""})
+            if url.path == "/background" and lib.background():
+                return self.send_file(lib.background())
+            if url.path in ("/audio", "/peaks") and lib.get(q.get("id")):
+                if url.path == "/peaks":
+                    return self.reply(lib.peaks(q["id"]))
+                p = lib.path(q["id"], " (Instrumental).wav" if q.get("spur") == "musik" else " (Gesang).wav")
+                if p.is_file():
+                    return self.send_file(p)
+            self.reply(b"", code=404)
+
+        def receive(self, dest, limit):
+            left = int(self.headers.get("Content-Length", 0))
+            if not 0 < left <= limit:
+                raise ValueError("Die Datei ist leer oder zu groß.")
+            with dest.open("wb") as f:
+                while left:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        raise ValueError("Die Übertragung wurde unterbrochen.")
+                    f.write(chunk)
+                    left -= len(chunk)
+
+        def set_background(self, tmp, ext):
+            while old := lib.background():
+                old.unlink()
+            tmp.replace(lib.folder / f"hintergrund{ext}")
+
+        def put(self, url):
+            name = re.sub(r"[/\\:\x00]", "_", parse_qs(url.query)["name"][0]).lstrip(".")[-200:] or "song"
+            if url.path == "/upload":
+                token = secrets.token_hex(8)
+                (uploads / token).mkdir()
+                try:
+                    self.receive(uploads / token / name, 1 << 30)
+                except Exception:
+                    shutil.rmtree(uploads / token, ignore_errors=True)
+                    raise
+                return self.reply({"token": token})
+            if url.path == "/background":
+                ext = Path(name).suffix.lower()
+                if ext not in (".jpg", ".jpeg", ".png"):
+                    return self.fail("Bitte ein JPG- oder PNG-Bild wählen.")
+                tmp = lib.folder / ".hintergrund-neu"
+                self.receive(tmp, 50 << 20)
+                self.set_background(tmp, ext)
+                return self.reply({})
+            self.fail("Unbekannt.", 404)
+
+        def post(self, url):
+            size = int(self.headers.get("Content-Length", 0))
+            if size > 20 << 20:
+                return self.fail("Zu groß.")
+            d = json.loads(self.rfile.read(size) or b"null")
+            if url.path == "/offset":
+                lib.settings.write_text(json.dumps(max(-5.0, min(5.0, float(d)))))
+            elif url.path == "/save":
+                if jobs.busy(d["id"]):
+                    return self.fail("Der Song wird gerade neu berechnet.", 409)
+                lib.save(d)
+            elif url.path == "/reference":
+                if not lib.get(d["id"]):
+                    return self.fail("Diesen Song gibt es nicht mehr.")
+                lib.path(d["id"], " (Original).txt").write_text(str(d["text"]), encoding="utf-8")
+            elif url.path == "/delete":
+                if jobs.busy(d["id"]):
+                    return self.fail("Der Song wird gerade neu berechnet.", 409)
+                lib.delete(d["id"])
+            elif url.path == "/realign":
+                s = lib.get(d["id"])
+                if not s or not s["lines"]:
+                    return self.fail("Dieser Song hat noch keinen Text.")
+                jobs.add(s["title"], [f"--neu={s['id']}"], song=s["id"])
+            elif url.path == "/import":
+                if not re.fullmatch(r"[0-9a-f]{16}", d["token"]):
+                    return self.fail("Unbekannte Datei.")
+                box = uploads / d["token"]
+                song = next(p for p in box.iterdir())
+                args = [f"--song={song}"]
+                if d.get("text", "").strip():
+                    # der Text liegt außerhalb des Song-Ordners, damit iterdir eindeutig bleibt
+                    t = uploads / f"{d['token']}.txt"
+                    t.write_text(d["text"], encoding="utf-8")
+                    args.append(f"--text={t}")
+                if re.fullmatch(r"[a-z]{2}", d.get("language") or ""):
+                    args.append(f"--sprache={d['language']}")
+                jobs.add(song.name, args, cleanup=box)
+            elif url.path == "/job-remove":
+                jobs.remove(d["id"])
+            elif url.path == "/quit":
+                self.close_connection = True
+                self.reply({})
+                threading.Thread(target=ui.quit).start()
+                return
+            elif url.path == "/update-check":
+                latest = Update().version
+                return self.reply({"current": VERSION, "latest": latest, "newer": newer(latest)})
+            elif url.path == "/update":
+                if any(j["state"] in ("wartet", "läuft") for j in jobs.public()):
+                    return self.fail("Es wird noch ein Song verarbeitet.")
+                Update().apply()
+                self.close_connection = True
+                self.reply({})
+                threading.Thread(target=ui.quit).start()
+                return
+            elif url.path == "/focus":
+                ui.focus()
+            elif url.path == "/display":
+                ui.open_display()
+            elif url.path == "/fullscreen":
+                ui.fullscreen()
+            elif url.path == "/web":
+                webbrowser.open("https://www.google.com/search?" + urlencode({"q": str(d["q"])[:300]}))
+            elif url.path == "/clipboard":
+                if "text" in d:
+                    clipboard(str(d["text"]))
+                else:
+                    return self.reply({"text": clipboard()})
+            elif url.path == "/pick":
+                paths = [Path(p) for p in ui.pick(d["kind"])]
+                if d["kind"] == "bild":
+                    for p in paths:
+                        tmp = lib.folder / ".hintergrund-neu"
+                        shutil.copyfile(p, tmp)
+                        self.set_background(tmp, p.suffix.lower())
+                    return self.reply([p.name for p in paths])
+                out = []
+                for p in paths:
+                    token = secrets.token_hex(8)
+                    (uploads / token).mkdir()
+                    shutil.copyfile(p, uploads / token / p.name)
+                    out.append({"name": p.name, "token": token})
+                return self.reply(out)
+            else:
+                return self.fail("Unbekannt.", 404)
+            self.reply({})
+    return Handler
+
+
+# ---------- Mac-App ----------
+def stop_running(port):
+    """Beendet eine laufende ältere Fassung, damit nach dem Update die neue startet."""
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        with urllib.request.urlopen(url + "ping", timeout=2) as r:
+            if json.load(r).get("app") != "karaoke-studio":
+                return
+        with urllib.request.urlopen(url + "jobs", timeout=2) as r:
+            if any(j["state"] in ("wartet", "läuft") for j in json.load(r)):
+                sys.exit("DJ Karaoke Studio verarbeitet gerade noch einen Song. Bitte danach noch einmal versuchen.")
+        urllib.request.urlopen(url + "quit", data=b"{}", timeout=2).close()
+        for _ in range(30):
+            time.sleep(0.2)
+            urllib.request.urlopen(url + "ping", timeout=2).close()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+HOME = Path.home() / "DJ Karaoke Studio"      # alles an einem Ort
+OLD_SONGS = Path.home() / "Karaoke"
+
+
+def install(port):
+    if sys.platform != "darwin":
+        sys.exit("Das Einrichten als App geht nur auf dem Mac.")
+    stop_running(port)
+    uv = os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+    setup(uv, HOME, Path.home())
+    print(f"\nFertig. Alles liegt in: {HOME}")
+    subprocess.run(["open", "-R", str(HOME / "DJ Karaoke Studio.app")])
+    subprocess.run(["open", str(HOME / "DJ Karaoke Studio.app")])
+
+
+def requirements(source=None):
+    head = (source or Path(__file__).read_text(encoding="utf-8")).split("# ///")[1]
+    return re.findall(r'^#\s+"(.+)",$', head, re.M)
+
+
+def setup(uv, home, user):
+    prog, songs, models = home / "Programm", home / "Songs", home / "Modelle"
+    for d in (prog, songs, models):
+        d.mkdir(parents=True, exist_ok=True)
+    env = {k: x for k, x in os.environ.items()
+           if k not in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH", "XDG_CACHE_HOME")}
+    env.update(UV_PYTHON_INSTALL_DIR=str(prog / "python"), UV_PYTHON_PREFERENCE="only-managed")
+
+    def run(*cmd):
+        if subprocess.run([str(c) for c in cmd], env=env).returncode:
+            sys.exit("\nDas Einrichten hat nicht geklappt. Deine Songs sind unverändert. "
+                     "Kopier bitte die Meldung darüber.")
+
+    print("1/4 Richte Python und die Bibliotheken ein ...", flush=True)
+    venv = prog / "umgebung"
+    shutil.rmtree(venv, ignore_errors=True)
+    run(uv, "venv", "--python", "3.11", venv)
+    python = venv / "bin/python"
+    run(uv, "pip", "install", "--python", python, *requirements())
+    print("2/4 Prüfe die Installation ...", flush=True)
+    run(python, "-c", "import torch, demucs.pretrained, stable_whisper, webview, soundfile, imageio_ffmpeg")
+
+    print("3/4 Lege die App an und übernehme Songs und Modelle ...", flush=True)
+    script = prog / "karaoke_studio.py"
+    if script.resolve() != Path(__file__).resolve():
+        shutil.copyfile(__file__, script)
+    write_app(python, script, prog / "protokoll.txt", home / "DJ Karaoke Studio.app")
+    earlier = [user / "CDJ Karaoke Studio", user / "Karaoke Studio"]      # frühere Namen
+    left = 0
+    for before in earlier:
+        move_into(before / "Modelle", models)
+        left += move_into(before / "Songs", songs)
+    left += move_into(user / "Karaoke", songs)
+    cache = user / ".cache"
+    for old, new in ((cache / "whisper/large-v3-turbo.pt", models / "whisper/large-v3-turbo.pt"),
+                     (cache / "torch/hub/checkpoints/955717e8-8726e21a.th",
+                      models / "torch/hub/checkpoints/955717e8-8726e21a.th")):
+        if old.is_file() and not new.exists():
+            new.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(old, new)
+
+    print("4/4 Räume die alte Version auf ...", flush=True)
+    shutil.rmtree(user / "Applications/Karaoke Studio.app", ignore_errors=True)
+    shutil.rmtree(user / "Library/Application Support/Karaoke Studio", ignore_errors=True)
+    for before in filter(Path.is_dir, earlier):
+        shutil.rmtree(before / "Programm", ignore_errors=True)
+        shutil.rmtree(before / f"{before.name}.app", ignore_errors=True)
+        (before / ".DS_Store").unlink(missing_ok=True)
+        if not any(before.iterdir()):
+            before.rmdir()
+    if left:
+        print(f"Hinweis: {left} Datei(en) gab es im neuen Ordner schon. Sie liegen noch im bisherigen Ordner.")
+
+
+def installed_app():
+    """Pfad der eingerichteten App, None beim direkten Start aus einer Datei."""
+    here = Path(__file__).resolve().parent
+    app = here.parent / "DJ Karaoke Studio.app"
+    return app if here.name == "Programm" and app.is_dir() else None
+
+
+def newer(version):
+    def numbers(x):
+        return [int(n) for n in x.split(".")]
+    return numbers(version) > numbers(VERSION)
+
+
+class Update:
+    """Lädt die Fassung aus der GitHub-Ablage und tauscht das Programm aus."""
+
+    def __init__(self):
+        if not REPO or not installed_app():
+            raise ValueError("Updates gehen nur in der eingerichteten App.")
+        url = f"https://raw.githubusercontent.com/{REPO}/main/karaoke_studio.py"
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                self.source = r.read(20 << 20).decode("utf-8")
+        except OSError as e:
+            raise ValueError(f"GitHub ist nicht erreichbar ({e}). Hast du Internet?") from e
+        m = re.search(r'^VERSION = "(\d+(?:\.\d+)*)"$', self.source, re.M)
+        if not m:
+            raise ValueError("Auf GitHub liegt keine gültige Fassung.")
+        self.version = m[1]
+
+    def apply(self):
+        if not newer(self.version):
+            raise ValueError("Du hast schon die neueste Version.")
+        try:
+            compile(self.source, "karaoke_studio.py", "exec")
+        except SyntaxError as e:
+            raise ValueError("Die Fassung auf GitHub ist beschädigt, es wurde nichts geändert.") from e
+        script = Path(__file__).resolve()
+        need = requirements(self.source)
+        if need != requirements():
+            log("Aktualisiere Bibliotheken ...")
+            uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+            r = subprocess.run([uv, "pip", "install", "--python", sys.executable, *need],
+                               capture_output=True, text=True)
+            if r.returncode:
+                log(r.stderr)
+                raise ValueError("Die Bibliotheken ließen sich nicht aktualisieren. Details stehen im Status.")
+        new = script.with_name("karaoke_studio.neu")
+        new.write_text(self.source, encoding="utf-8")
+        shutil.copyfile(script, script.with_name("karaoke_studio_vorher.py"))
+        new.replace(script)
+        log(f"Version {self.version} installiert, starte neu.")
+        subprocess.Popen(["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.3; done; sleep 1; open "$2"',
+                          "sh", str(os.getpid()), str(installed_app())], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def move_into(src, dst):
+    """Verschiebt den Inhalt, überschreibt nichts. Liefert die Zahl der übrigen Dateien."""
+    if not src.is_dir():
+        return 0
+    for p in list(src.iterdir()):
+        if p.name == ".DS_Store":
+            p.unlink()
+        elif not (dst / p.name).exists():
+            shutil.move(p, dst / p.name)
+        elif p.is_dir():
+            move_into(p, dst / p.name)
+    left = sum(p.is_file() for p in src.rglob("*"))
+    if not left:
+        shutil.rmtree(src)
+    return left
+
+
+def write_app(python, script, logfile, app):
+    icon = base64.b64decode(ICON)
+    (script.parent / "symbol.png").write_bytes(icon)
+    (app / "Contents/MacOS").mkdir(parents=True, exist_ok=True)
+    (app / "Contents/Resources").mkdir(exist_ok=True)
+    chunk = b"ic09" + struct.pack(">I", len(icon) + 8) + icon      # 512 x 512 Pixel
+    (app / "Contents/Resources/symbol.icns").write_bytes(b"icns" + struct.pack(">I", len(chunk) + 8) + chunk)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleName": "DJ Karaoke Studio", "CFBundleDisplayName": "DJ Karaoke Studio",
+        "CFBundleIdentifier": "local.dj-karaoke.studio", "CFBundleExecutable": "start",
+        "CFBundleIconFile": "symbol", "CFBundlePackageType": "APPL", "CFBundleVersion": VERSION,
+        "CFBundleShortVersionString": VERSION, "NSHighResolutionCapable": True,
+        "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+        # das Dock-Symbol meldet das Programmfenster selbst an, sonst gäbe es zwei
+        "LSUIElement": True}))
+    q = shlex.quote
+    start = app / "Contents/MacOS/start"
+    start.write_text(
+        "#!/bin/bash\n"
+        f"if [ ! -x {q(str(python))} ]; then\n"
+        "  osascript -e 'display alert \"DJ Karaoke Studio wurde verschoben\" message "
+        "\"Bitte leg den Ordner DJ Karaoke Studio zurück in deinen Benutzerordner oder richte die App neu ein.\"'\n"
+        "  exit 1\nfi\n"
+        f"exec {q(str(python))} -u {q(str(script))} >> {q(str(logfile))} 2>&1\n")
+    start.chmod(0o755)
+    os.utime(app)
+
+
+# ---------- Fenster ----------
+def clipboard(text=None):
+    if sys.platform != "darwin":
+        raise RuntimeError("Die Zwischenablage geht hier nur mit Cmd + V.")
+    env = {**os.environ, "LC_CTYPE": "UTF-8", "LC_ALL": "en_US.UTF-8"}
+    if text is None:
+        return subprocess.run(["pbpaste"], capture_output=True, env=env, timeout=5).stdout.decode("utf-8", "replace")
+    subprocess.run(["pbcopy"], input=text.encode(), env=env, timeout=5)
+
+
+class Ui:
+    """Eigenes Programmfenster. Ohne Fenster (active = False) läuft alles im Browser."""
+    active = False
+    window = display = awake = None
+    closing_since = 0.0
+
+    def __init__(self):
+        self.done = threading.Event()
+
+    def run(self, url):
+        import webview
+        if sys.platform == "darwin":
+            from Foundation import NSBundle
+            NSBundle.mainBundle().infoDictionary()["CFBundleName"] = "DJ Karaoke Studio"
+        icon = Path(__file__).with_name("symbol.png")
+        if not icon.is_file():
+            icon = Path(tempfile.gettempdir()) / "karaoke-studio-symbol.png"
+            icon.write_bytes(base64.b64decode(ICON))
+        self.webview, self.url, self.active = webview, url, True
+        self.window = webview.create_window("DJ Karaoke Studio", url, width=1360, height=860, min_size=(900, 600),
+                                            background_color="#0f1216", text_select=True)
+        self.window.events.closing += self.on_closing
+        self.window.events.closed += self.quit
+        webview.start(icon=str(icon))
+        self.done.set()
+
+    def on_closing(self):
+        # Erst die Seite speichern und nachfragen lassen. Ein zweiter Klick schließt sofort.
+        now = time.monotonic()
+        if self.done.is_set() or 1 < now - self.closing_since < 30:
+            return True
+        self.closing_since = now
+        threading.Thread(target=self.ask_page, daemon=True).start()
+        return False
+
+    def ask_page(self):
+        try:
+            self.window.evaluate_js("closeApp(); 0")
+        except Exception as e:
+            log(f"Fenster antwortet nicht: {e}")
+            self.quit()
+
+    def quit(self):
+        if self.done.is_set():
+            return
+        self.done.set()
+        self.stay_awake(False)
+        if self.active:
+            for w in list(self.webview.windows):
+                try:
+                    w.destroy()
+                except Exception as e:
+                    log(f"Fenster schließen: {e}")
+
+    def focus(self):
+        if self.window:
+            self.window.restore()
+            self.window.show()
+
+    def pick(self, kind):
+        types = ("Bilder (*.jpg;*.jpeg;*.png)" if kind == "bild"
+                 else "Audiodateien (*.mp3;*.wav;*.aif;*.aiff;*.flac;*.m4a;*.aac;*.ogg)",)
+        mode = getattr(self.webview, "FileDialog", None)
+        mode = mode.OPEN if mode else self.webview.OPEN_DIALOG
+        return self.window.create_file_dialog(mode, allow_multiple=kind != "bild", file_types=types) or []
+
+    def open_display(self):
+        if self.display:
+            self.display.restore()
+            self.display.show()
+            return
+        screens = self.webview.screens
+        self.display = self.webview.create_window(
+            "Karaoke-Anzeige", self.url + "anzeige", width=1100, height=640, background_color="#0b0d10",
+            screen=screens[1] if len(screens) > 1 else None)
+        self.display.events.closed += self.display_closed
+        self.stay_awake(True)
+
+    def display_closed(self):
+        self.display = None
+        self.stay_awake(False)
+
+    def fullscreen(self):
+        if self.display:
+            self.display.toggle_fullscreen()
+
+    def stay_awake(self, on):
+        # verhindert, dass der Bildschirm während der Anzeige dunkel wird
+        if self.awake:
+            self.awake.terminate()
+            self.awake = None
+        if on and sys.platform == "darwin":
+            self.awake = subprocess.Popen(["caffeinate", "-di", "-w", str(os.getpid())])
+
+
+def default_folder():
+    here = Path(__file__).resolve().parent
+    if here.name == "Programm" and (here.parent / "Songs").is_dir():
+        return here.parent / "Songs"
+    return HOME / "Songs" if (HOME / "Songs").is_dir() else OLD_SONGS
+
+
+def main():
+    p = argparse.ArgumentParser(description="DJ Karaoke Studio: Songs einlesen, Texte bearbeiten, Anzeige")
+    p.add_argument("--installieren", action="store_true", help="als Mac-App einrichten")
+    p.add_argument("--ordner", type=Path, default=default_folder())
+    p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--blt", default="http://127.0.0.1:17081/params.json", help="Adresse von Beat Link Trigger")
+    p.add_argument("--browser", action="store_true", help="im Browser statt im eigenen Fenster")
+    p.add_argument("--kein-browser", action="store_true", help="nur den Server starten")
+    for name in ("--song", "--text"):
+        p.add_argument(name, type=Path, help=argparse.SUPPRESS)
+    p.add_argument("--neu", help=argparse.SUPPRESS)
+    p.add_argument("--sprache", help=argparse.SUPPRESS)
+    p.add_argument("--modell", default="turbo", help=argparse.SUPPRESS)
+    a = p.parse_args()
+    if a.installieren:
+        return install(a.port)
+    a.ordner = a.ordner.resolve()
+    models = Path(__file__).resolve().parent.parent / "Modelle"
+    if models.is_dir():
+        os.environ.update(XDG_CACHE_HOME=str(models), TORCH_HOME=str(models / "torch"))
+    a.ordner.mkdir(parents=True, exist_ok=True)
+    if a.song or a.neu:
+        return work(a)
+
+    url = f"http://127.0.0.1:{a.port}/"
+    try:
+        with urllib.request.urlopen(url + "ping", timeout=2) as r:
+            if json.load(r).get("app") == "karaoke-studio":
+                print("DJ Karaoke Studio läuft schon.")
+                if a.browser:
+                    webbrowser.open(url)
+                elif not a.kein_browser:
+                    urllib.request.urlopen(url + "focus", data=b"{}", timeout=5).close()
+                return
+    except (OSError, ValueError, AttributeError):
+        pass
+    lib, jobs, ui = Library(a.ordner), Jobs(a.ordner), Ui()
+    with tempfile.TemporaryDirectory(prefix="karaoke-") as tmp:
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", a.port),
+                                         make_handler(lib, jobs, Path(tmp), a.blt, a.port, ui))
+        except OSError:
+            sys.exit(f"Port {a.port} ist von einem anderen Programm belegt.")
+        server.daemon_threads = True
+        log(f"DJ Karaoke Studio {VERSION}: {url}")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            if not a.browser and not a.kein_browser:
+                try:
+                    ui.run(url)
+                except Exception:
+                    log(traceback.format_exc())
+                    log("Das eigene Fenster geht nicht, öffne stattdessen den Browser.")
+                    ui.active = False
+            if not ui.active:
+                if not a.kein_browser:
+                    webbrowser.open(url)
+                ui.done.wait()
+        except KeyboardInterrupt:
+            pass
+        ui.stay_awake(False)
+        jobs.stop()
+        time.sleep(0.3)      # letzte Antwort noch ausliefern
+        server.shutdown()
+
+
+# Programmsymbol (PNG)
+ICON = (
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAABmJLR0QA/wD/AP+gvaeTAAAgAElEQVR4nOzdd5xkVZk38N+5t27l"
+    "2Ll7ZnryAEMQYWAiMKwEhyyKYQEJAgaUYEDXgK6rILqua9hddXfdNa2vuqLgrriIojKEGQFFkjBMDt0zHaurK1fd8/5RMwg4lbpv"
+    "3VS/7+fjx31979x6uvvWPc899znPAYiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI"
+    "iIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI"
+    "iIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiOjwhNUB"
+    "kPXklg0+jKfmQ+oLAGUBgHlQ0AMdXRDoBNAFyBAgYgf/iRdAyOKwiejP0gAKB//vyYP/7zFIjEHBKHQcgCJ2Qdd3AOoOdIZ2iaX3"
+    "5C2OmSzGBKCNSAkFj61eBl05DhKvAsSxgDwWEPN5LRC1FQnInRDKHyHlkwCegCL/iBUPPi8EpNXBkTl403cx+eiJQejBkyDlOkCs"
+    "AeQaAHGr4yIi25oA8BAgHoLAgyiVNos1D2etDopagwmAy8jfrVuEMs6AwBkANgAIWx0TETlWDhIbIXAfJO4TqzY+ZnVAZBwmAC4g"
+    "N61dAaG8CVK+HsBCq+MhItfaCuBH0MX3xeoHHrc6GJodJgAOJR8+9SgI/a0QeCOARVbHQ0TtRrwA6D+Aqn9brHj4T1ZHQ81jAuAg"
+    "8v71fgRL50PiOgi8hn8/IrKJxyDxdQSC3xWvujdtdTDUGA4gDiAfXr8AavlGSHkli/iIyMYmAPmfKMkvirUP7bQ6GKqNCYCNyYdP"
+    "OQGKvAnAWwB4rI6HiKhBOoCfQcpPi1UPPmJ1MHR4TABsSG5aewqE+CQk1lsdCxHRLP0SQrlVnPzbh6wOhF6OCYCNyIfXrYSCjwI4"
+    "z+pYiIgMJXEfVPERcdIDm60OhSqYANiAfOTUpRDlzwHiQqtjISJqIQmJH0PFB8RJG7dZHUy7YwJgIXn/+jCCpfcD+BAAn9XxEBGZ"
+    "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"
+    "ml0YfzPENuL5mzD9b5jWNWnXoUVERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE"
+    "RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE"
+    "RERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERETC6f8AVTdZ"
+    "G7b7KYUAAAAASUVORK5CYII=")
+
+# ---------- Seiten ----------
+SHARED = r"""const NATIVE = false;
+const key = s => (s || "").normalize("NFKC").toLowerCase()
+  .replace(/\.(mp3|wav|aiff?|flac|m4a)$/, "").replace(/^\s*\d{2,3}[\s._-]+/, "")
+  .replace(/[^\p{L}\p{N}]/gu, "");
+function findSong(songs, track) {
+  const t = key(track.title), at = key((track.artist || "") + " " + track.title);
+  if (!t) return {};
+  const hits = songs.filter(s => {
+    const st = key(s.title), sat = key((s.artist || "") + " " + s.title);
+    if (st === t) return !s.artist || !track.artist || key(s.artist) === key(track.artist);
+    return sat === t || sat === at || st === at;
+  });
+  const ok = hits.filter(s => !track.duration || Math.abs(s.duration - track.duration) <= 3);
+  return {song: ok[0], wrongLength: hits.length > 0 && !ok.length};
+}
+function view(lines, t) {
+  // letzte Zeile, die schon begonnen hat
+  let i = -1;
+  while (i + 1 < lines.length && lines[i + 1][0].s <= t) i++;
+  const end = i >= 0 ? lines[i][lines[i].length - 1].e : 0;
+  const nxt = lines[i + 1];
+  const pause = nxt ? nxt[0].s - end : Infinity;
+  if (i >= 0 && (t < end + 0.25 || (pause > 4 && t < end + 1.2))) return {now: i, next: pause <= 4 ? i + 1 : -1};
+  if (!nxt) return {now: -1, next: -1};
+  const wait = nxt[0].s - t;
+  if (pause <= 4 || wait <= 4) {
+    const after = lines[i + 2], e = nxt[nxt.length - 1].e;
+    return {now: i + 1, next: after && after[0].s - e <= 4 ? i + 2 : -1,
+            dots: pause > 4 && wait <= 3 ? Math.ceil(wait) : 0};
+  }
+  return {now: -1, next: -1};
+}
+function buildLine(el, line, fill) {
+  el.textContent = "";
+  const out = [];
+  (line || []).forEach((w, n) => {
+    if (n) el.append(" ");
+    const s = document.createElement("span");
+    s.className = "w"; s.textContent = w.w;
+    if (fill) { const b = document.createElement("b"); b.textContent = w.w; b.setAttribute("aria-hidden", "true"); s.append(b); out.push(b); }
+    el.append(s);
+  });
+  return out;
+}
+function fillLine(els, line, t) {
+  line.forEach((w, n) => {
+    const f = Math.min(1, Math.max(0, (t - w.s) / Math.max(0.08, w.e - w.s)));
+    const c = f >= 1 ? "inset(-20% -10% -20% 0)" : `inset(-20% ${(100 - f * 100).toFixed(1)}% -20% 0)`;
+    if (els[n].style.clipPath !== c) els[n].style.clipPath = c;
+  });
+}
+"""
+
+STUDIO = r"""<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><title>DJ Karaoke Studio</title>
+<style>
+*{box-sizing:border-box;margin:0}
+:root{--bg:#0f1216;--side:#161a20;--box:#1e242c;--line:#343d48;--text:#f2f4f7;--soft:#aab3bf;--hot:#ffc93c;--bad:#ff8d7a;--ok:#7ddc9a}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:15px/1.45 "Avenir Next","Helvetica Neue",Arial,sans-serif;display:grid;grid-template-columns:290px minmax(0,1fr);overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+button,select{background:var(--box);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:#66727f}
+button:disabled{opacity:.45;cursor:default}
+button.main{background:var(--hot);color:#1d1600;border-color:var(--hot);font-weight:600}
+:focus-visible{outline:2px solid var(--hot);outline-offset:1px}
+input,textarea{background:#0b0e12;border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
+[hidden]{display:none!important}
+aside{background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;gap:12px;padding:16px;min-height:0}
+#drop{border:1.5px dashed #56616e;border-radius:8px;padding:16px;text-align:center;width:100%;white-space:normal;background:none}
+#drop.over{border-color:var(--hot);background:#2a2617}
+#drop small{color:var(--soft);display:block}
+#jobs{display:grid;gap:8px;max-height:35vh;overflow:auto}
+.job{background:var(--box);border-radius:6px;padding:8px 10px;font-size:13px}
+.job b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.job .row{display:flex;justify-content:space-between;gap:8px;align-items:center;color:var(--soft)}
+.job .row span{overflow-wrap:anywhere}
+.job.fehler .row span{color:var(--bad)}
+.job button{padding:1px 8px;font-size:12px}
+.job progress{width:100%;height:6px;accent-color:var(--hot);margin-top:4px}
+#songs{flex:1;overflow:auto;list-style:none;padding:2px;margin:0 -2px}
+#songs button{width:100%;text-align:left;background:none;border-color:transparent;white-space:normal;padding:8px 10px}
+#songs button:hover{background:var(--box)}
+#songs button[aria-current=true]{background:var(--box);border-color:var(--hot)}
+#songs small{display:block;color:var(--soft)}
+#foot{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+#xdj{font-size:13px;color:var(--soft)}
+#foot .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+main{display:flex;flex-direction:column;min-height:0;min-width:0}
+#empty{margin:auto;max-width:440px;text-align:center;color:var(--soft)}
+#empty h1{color:var(--text);font-size:24px;margin-bottom:8px}
+#editor{display:flex;flex-direction:column;min-height:0;flex:1}
+#head{display:flex;gap:10px;align-items:end;padding:14px 20px;flex-wrap:wrap}
+#head label{display:grid;font-size:13px;color:var(--soft);flex:1 1 160px}
+#head label input{color:var(--text);font-size:15px}
+#saved{font-size:13px;color:var(--soft);min-width:84px;padding-bottom:8px}
+#previewbox{height:92px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:30px;font-weight:700;line-height:1.25;padding:0 20px;background:#090b0e;overflow:hidden}
+.w{position:relative;display:inline-block;white-space:pre}
+.w b{font-weight:inherit;position:absolute;left:0;top:0;color:var(--hot);white-space:pre;clip-path:inset(-20% 100% -20% 0)}
+#wave{display:block;width:100%;height:150px;background:#0b0e12;touch-action:none;border-block:1px solid var(--line)}
+#bar{display:flex;gap:8px;align-items:center;padding:10px 20px;flex-wrap:wrap}
+#time{font-variant-numeric:tabular-nums;min-width:112px}
+#bar .gap{flex:1}
+#tapinfo{background:#2a2617;border-block:1px solid #6b5a1e;padding:8px 20px}
+#lines{flex:1;overflow:auto;padding:4px 20px 20px;list-style:none;border-top:1px solid var(--line)}
+#lines li{display:grid;grid-template-columns:36px 62px minmax(0,1fr) auto;gap:8px;align-items:center;padding:3px 6px;border-radius:6px}
+#lines li.sel{background:var(--box)}
+#lines li.play time{color:var(--hot)}
+#lines time{font-variant-numeric:tabular-nums;color:var(--soft);font-size:13px}
+#lines input{width:100%;background:transparent;border-color:transparent;font-size:16px}
+#lines li:hover input,#lines input:focus{border-color:var(--line);background:#0b0e12}
+#lines li button{padding:3px 8px;background:none;border-color:transparent;color:var(--soft)}
+#lines li button:hover{border-color:var(--line);color:var(--text)}
+#lines .acts{visibility:hidden}
+#lines li:hover .acts,#lines li.sel .acts,#lines li:focus-within .acts{visibility:visible}
+dialog{margin:auto;background:var(--side);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:22px;width:min(560px,92vw)}
+dialog::backdrop{background:rgba(0,0,0,.65)}
+dialog h2{font-size:19px;margin-bottom:10px}
+dialog p,dialog li{color:var(--soft)}
+dialog ul{padding-left:18px;margin:8px 0;max-height:22vh;overflow:auto}
+dialog label{display:grid;gap:4px;margin-top:12px}
+dialog textarea{min-height:150px;resize:vertical}
+dialog .end{display:flex;justify-content:end;gap:8px;margin-top:18px}
+dialog dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px}
+dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
+#dcmp{width:min(1080px,94vw);height:min(760px,90vh)}
+#dcmp[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px}
+#dcmp h2{margin:0}
+#cgrid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,1.7fr);gap:18px;min-height:0}
+#cleft{display:flex;flex-direction:column;gap:8px;min-height:0}
+#cleft textarea{flex:1;min-height:80px;resize:none}
+#cright{overflow:auto;min-height:0}
+#cright h3{font-size:15px;margin:14px 0 6px}#cright h3:first-child{margin-top:0}
+.diff{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:8px;align-items:center;padding:8px;background:var(--box);border-radius:6px;margin-bottom:6px}
+.diff p{color:var(--soft);overflow-wrap:anywhere}.diff p+p{color:var(--text)}
+.diff del{color:var(--bad)}.diff ins{color:var(--ok);text-decoration:none;font-weight:600}
+.diff .do{display:flex;gap:6px}.diff button{padding:3px 9px}
+#dcmp .end{margin:0;flex-wrap:wrap}#cinfo{margin-right:auto;align-self:center}
+#alive{display:flex;align-items:center;gap:8px;text-align:left;font-size:13px}
+#alive::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--ok);flex:none}
+#alive.warn::before{background:var(--hot)}#alive.dead::before{background:var(--bad)}
+#dead{position:fixed;top:0;left:0;right:0;z-index:5;background:#7a2416;color:#fff;padding:10px 20px;text-align:center}
+#log{background:#0b0e12;border:1px solid var(--line);border-radius:6px;padding:10px;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 Menlo,monospace;margin-top:14px}
+#dstat{width:min(680px,92vw)}
+</style></head><body>
+<div id="dead" role="alert" hidden>DJ Karaoke Studio antwortet nicht mehr. Starte die App neu. Ein Browserfenster verbindet sich danach von selbst wieder.</div>
+<aside>
+  <button id="drop">Songs hierher ziehen<small>oder klicken zum Auswählen</small></button>
+  <input type="file" id="file" multiple accept="audio/*,.mp3,.wav,.aif,.aiff,.flac,.m4a" hidden>
+  <div id="jobs" aria-live="polite"></div>
+  <input id="search" type="search" placeholder="Song suchen" aria-label="Song suchen">
+  <ul id="songs"></ul>
+  <div id="foot">
+    <button id="alive">Programm läuft</button>
+    <p id="xdj">XDJ: suche Verbindung ...</p>
+    <button id="show" class="main">Anzeige für Beamer öffnen</button>
+    <div class="two"><button id="bgbtn">Hintergrund</button><button id="quit">Beenden</button></div>
+    <input type="file" id="bgfile" accept="image/jpeg,image/png" hidden>
+  </div>
+</aside>
+<main>
+  <div id="empty"><h1>DJ Karaoke Studio</h1><p>Wähle links einen Song aus oder zieh eine Audiodatei hinein.</p></div>
+  <section id="editor" hidden>
+    <div id="head">
+      <label>Titel (wie in rekordbox)<input id="title"></label>
+      <label>Interpret<input id="artist"></label>
+      <span id="saved" role="status"></span>
+      <button id="undo" title="Cmd + Z">Rückgängig</button><button id="redo" title="Cmd + Shift + Z">Wiederholen</button>
+      <button id="del">Song löschen</button>
+    </div>
+    <div id="previewbox"><div id="preview"></div></div>
+    <canvas id="wave" aria-label="Zeitleiste mit Wörtern"></canvas>
+    <div id="bar">
+      <button id="play" class="main">Abspielen</button><span id="time"></span>
+      <select id="track" aria-label="Tonspur"><option value="gesang">Gesang</option><option value="musik">Instrumental</option></select>
+      <select id="speed" aria-label="Tempo"><option value="1">100 %</option><option value=".75">75 %</option><option value=".5">50 %</option></select>
+      <select id="zoom" aria-label="Zoom"><option value="4">4 Sekunden</option><option value="8" selected>8 Sekunden</option><option value="16">16 Sekunden</option><option value="40">40 Sekunden</option></select>
+      <span class="gap"></span>
+      <button id="earlier" title="Markierte Zeile 0,05 s früher">Zeile früher</button><button id="later" title="Markierte Zeile 0,05 s später">Zeile später</button>
+      <button id="tap">Zeiten einklopfen</button><button id="realign">Zeiten neu berechnen</button><button id="compare">Mit Original vergleichen</button><button id="help">Hilfe</button>
+    </div>
+    <div id="tapinfo" hidden>Drück die <b>Leertaste</b> genau dann, wenn das markierte Wort beginnt. <b>Esc</b> beendet und übernimmt die Zeiten.</div>
+    <ol id="lines"></ol>
+  </section>
+</main>
+<audio id="audio" preload="auto"></audio>
+<dialog id="dimport"><form method="dialog"><h2>Songs verarbeiten</h2><ul id="ifiles"></ul>
+  <label>Sprache<select id="ilang"><option value="">automatisch erkennen</option><option value="de">Deutsch</option><option value="en">Englisch</option><option value="es">Spanisch</option><option value="fr">Französisch</option><option value="it">Italienisch</option><option value="tr">Türkisch</option></select></label>
+  <label id="itextl">Text einfügen (optional, macht das Ergebnis genauer)<textarea id="itext" placeholder="Eine Zeile pro Karaoke-Zeile"></textarea></label>
+  <div class="end"><button value="no">Abbrechen</button><button value="yes" class="main">Verarbeiten</button></div></form></dialog>
+<dialog id="dcmp"><h2>Mit Originaltext vergleichen</h2>
+  <div id="cgrid"><div id="cleft"><label for="cref" style="margin:0">Originaltext hier einfügen</label>
+    <textarea id="cref" placeholder="Eine Zeile pro Karaoke-Zeile. Angaben wie [Refrain] werden ignoriert."></textarea>
+    <button id="cweb">1. Text im Web suchen und dort kopieren</button><button id="cpaste">2. Kopierten Text einfügen</button></div>
+    <div id="cright" aria-live="polite"></div></div>
+  <div class="end"><p id="cinfo"></p><button id="creplace">Ganzen Text ersetzen</button><button id="call">Alle Vorschläge übernehmen</button><button id="cclose" class="main">Schließen</button></div></dialog>
+<dialog id="dstat"><h2>Status</h2><dl id="slist"></dl><pre id="log" tabindex="0" aria-label="Protokoll"></pre>
+  <div class="end"><button id="update" hidden>Nach Updates suchen</button><button id="scopy">Bericht kopieren</button><button id="sclose" class="main">Schließen</button></div></dialog>
+<dialog id="dask"><form method="dialog"><h2 id="askh"></h2><p id="askp"></p><div class="end"><button value="no">Abbrechen</button><button value="yes" class="main" id="asky"></button></div></form></dialog>
+<dialog id="dhelp"><form method="dialog"><h2>So bearbeitest du</h2><dl>
+  <dt>Wort ändern</dt><dd>In die Zeile klicken und tippen. Die Zeiten der übrigen Wörter bleiben.</dd>
+  <dt>Enter</dt><dd>Teilt die Zeile an der Schreibmarke. Am Zeilenende entsteht eine neue Zeile.</dd>
+  <dt>Rücktaste</dt><dd>Am Zeilenanfang: verbindet mit der Zeile davor.</dd>
+  <dt>Zeitleiste</dt><dd>Wort ziehen verschiebt es, am Rand ziehen ändert Anfang oder Ende. Klick in die Wellenform springt dorthin, Scrollen blättert.</dd>
+  <dt>Leertaste</dt><dd>Abspielen und Pause (wenn kein Textfeld aktiv ist).</dd>
+  <dt>Einklopfen</dt><dd>Startet 2 Sekunden vor der markierten Zeile. Tempo 75 % macht es leichter.</dd>
+  <dt>Vergleichen</dt><dd>Originaltext einfügen: Du siehst Zeile für Zeile, was abweicht, und übernimmst nur, was stimmt.</dd>
+  <dt>Neu berechnen</dt><dd>Passt alle Zeiten automatisch an deinen korrigierten Text an. Zeiten von Hand gehen dabei verloren, „Rückgängig“ holt sie zurück.</dd>
+</dl><div class="end"><button class="main">Schließen</button></div></form></dialog>
+<script src="/shared.js"></script>
+<script>
+const $ = id => document.getElementById(id), audio = $("audio"), cv = $("wave"), cx = cv.getContext("2d");
+let songs = [], cur = null, undo = [], redo = [], sel = 0, peaks = [], start = 0, tap = null, drag = null;
+let saveTimer = null, saving = null, jobs = [], known = new Set(), firstPoll = true, files = [], shown = null, els = [], prevTime = "";
+const api = async (url, opt) => {
+  const r = await fetch(url, {cache: "no-store", ...opt});
+  if (!r.ok) throw new Error((await r.text()) || "Das hat nicht geklappt.");
+  return r.json();
+};
+const post = (url, data) => api(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+const fmt = t => `${Math.floor(t / 60)}:${(Math.floor(t * 10) / 10 % 60).toFixed(1).padStart(4, "0")}`;
+const r2 = x => Math.round(x * 100) / 100;
+function ask(h, p, yes, no = true) {
+  $("askh").textContent = h; $("askp").textContent = p; $("asky").textContent = yes;
+  $("dask").querySelector("[value=no]").hidden = !no;
+  const d = $("dask"); d.returnValue = "no"; d.showModal();
+  return new Promise(res => d.addEventListener("close", () => res(d.returnValue === "yes"), {once: true}));
+}
+const oops = e => ask("Das hat nicht geklappt", e.message === "Failed to fetch" || e.message === "Load failed" ? "DJ Karaoke Studio läuft nicht mehr. Starte es neu." : e.message, "OK", false);
+
+// ---------- Songliste ----------
+async function loadSongs() {
+  songs = (await api("/songs")).songs; listSongs();
+}
+function listSongs() {
+  const q = $("search").value.toLowerCase(), ul = $("songs"); ul.textContent = "";
+  for (const s of songs) {
+    if (q && !(s.title + " " + s.artist).toLowerCase().includes(q)) continue;
+    const li = document.createElement("li"), b = document.createElement("button"), sm = document.createElement("small");
+    b.textContent = s.title; sm.textContent = [s.artist, fmt(s.duration).split(".")[0]].filter(Boolean).join(" · ");
+    b.append(sm); b.setAttribute("aria-current", !!cur && cur.id === s.id);
+    b.onclick = () => openSong(s.id).catch(oops); li.append(b); ul.append(li);
+  }
+}
+$("search").oninput = listSongs;
+async function openSong(id, keepUndo) {
+  if (tap) endTap();
+  await flush();
+  const s = (await api("/songs")).songs.find(x => x.id === id);
+  if (!s) return;
+  const same = cur && cur.id === id;
+  if (!same || !keepUndo) { undo = []; redo = []; }
+  cur = structuredClone(s); sel = 0;
+  $("empty").hidden = true; $("editor").hidden = false; $("saved").textContent = "";
+  if (!same) {
+    audio.pause(); setTrack(0); start = 0; peaks = [];
+    api("/peaks?id=" + encodeURIComponent(id)).then(p => { if (cur && cur.id === id) peaks = p; }).catch(() => {});
+  }
+  render(); listSongs(); lockUI();
+}
+function setTrack(t) {
+  const playing = !audio.paused;
+  audio.src = `/audio?id=${encodeURIComponent(cur.id)}&spur=${$("track").value}`;
+  audio.onloadedmetadata = () => { audio.currentTime = t; audio.playbackRate = +$("speed").value; if (playing) audio.play(); };
+}
+
+// ---------- Ändern und Speichern ----------
+const snap = () => JSON.stringify({title: cur.title, artist: cur.artist, lines: cur.lines});
+function change(fn) {
+  const before = snap(); fn(); commit(before);
+}
+function commit(before) {
+  cur.lines = cur.lines.filter(l => l.length);
+  cur.lines.sort((a, b) => a[0].s - b[0].s);
+  if (snap() === before) return render();
+  undo.push(before); if (undo.length > 200) undo.shift(); redo = [];
+  render(); later();
+}
+function step(from, to) {
+  if (!from.length || tap) return;
+  to.push(snap()); Object.assign(cur, JSON.parse(from.pop())); render(); later();
+}
+function later() { $("saved").textContent = "Speichert ..."; clearTimeout(saveTimer); saveTimer = setTimeout(() => flush().catch(() => {}), 600); }
+async function flush() {
+  if (saving) await saving.catch(() => {});
+  if (!saveTimer || !cur) return;
+  clearTimeout(saveTimer); saveTimer = null;
+  const c = cur;
+  saving = post("/save", {id: c.id, title: c.title, artist: c.artist, lines: c.lines});
+  try { await saving; if (!saveTimer) $("saved").textContent = "Gespeichert"; loadSongs().catch(() => {}); }
+  catch (e) { $("saved").textContent = "Nicht gespeichert"; saveTimer = saveTimer || setTimeout(() => flush().catch(() => {}), 4000); throw e; }
+  finally { saving = null; }
+}
+addEventListener("beforeunload", e => { if (saveTimer || saving) { flush().catch(() => {}); e.preventDefault(); } });
+for (const f of ["title", "artist"]) $(f).onchange = () => {
+  const v = $(f).value.trim();
+  if (f === "title" && !v) return render();
+  change(() => { cur[f] = v; });
+};
+$("undo").onclick = () => step(undo, redo);
+$("redo").onclick = () => step(redo, undo);
+
+// ---------- Zeilen ----------
+const text = l => l.map(w => w.w).join(" ");
+const flat = () => cur.lines.flat();
+function retime(old, words, lo, hi) {
+  // unveränderte Wörter behalten ihre Zeit, neue verteilen sich auf die Lücke
+  const n = old.length, m = words.length, same = (i, j) => old[i].w.toLowerCase() === words[j].toLowerCase();
+  const L = Array.from({length: n + 1}, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+    L[i][j] = same(i, j) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const pairs = []; let i = 0, j = 0;
+  while (i < n && j < m) same(i, j) ? pairs.push([i++, j++]) : L[i + 1][j] >= L[i][j + 1] ? i++ : j++;
+  pairs.push([n, m]);
+  const out = []; let pi = 0, pj = 0;
+  for (const [a, b] of pairs) {
+    const O = old.slice(pi, a), N = words.slice(pj, b);
+    if (N.length === O.length) N.forEach((w, k) => out.push({...O[k], w}));
+    else if (N.length) {
+      let s, e; const need = 0.12 * N.length, prev = out[out.length - 1], next = old[a];
+      if (O.length) { s = O[0].s; e = O[O.length - 1].e; }
+      else {
+        s = prev ? prev.e : Math.max(lo, next ? next.s - 0.3 * N.length : lo);
+        e = next ? next.s : Math.min(hi, s + 0.3 * N.length);
+        if (e - s < need && prev) { s = prev.s + (prev.e - prev.s) / 2; prev.e = r2(s); }
+        if (e - s < need && next) { e = next.s + (next.e - next.s) / 2; next.s = r2(e); }
+      }
+      const sum = N.reduce((x, w) => x + w.length + 1, 0); let t = s;
+      N.forEach(w => { const d = (e - s) * (w.length + 1) / sum; out.push({w, s: r2(t), e: r2(t + d)}); t += d; });
+    }
+    if (a < n) out.push({...old[a], w: words[b]});
+    pi = a + 1; pj = b + 1;
+  }
+  return out;
+}
+const bounds = i => [i ? cur.lines[i - 1].at(-1).e : 0, cur.lines[i + 1] ? cur.lines[i + 1][0].s : cur.duration];
+function setText(i, v) {
+  const words = v.trim().split(/\s+/).filter(Boolean);
+  if (text(cur.lines[i]) !== words.join(" ")) cur.lines[i] = retime(structuredClone(cur.lines[i]), words, ...bounds(i));
+}
+function addAfter(i) {
+  const lo = i >= 0 ? cur.lines[i].at(-1).e : 0, hi = cur.lines[i + 1] ? cur.lines[i + 1][0].s : cur.duration;
+  let s = lo, e = Math.min(hi, lo + 1.5);
+  if (e - s < 0.3 && i >= 0) { const w = cur.lines[i].at(-1); s = r2(w.s + (w.e - w.s) / 2); w.e = s; e = Math.max(e, s + 0.05); }
+  cur.lines.splice(i + 1, 0, [{w: "Neu", s: r2(s), e: r2(e)}]);
+}
+function focusLine(i, pos) {
+  const el = $("lines").children[i]?.querySelector("input");
+  if (el) { el.focus(); pos === "all" ? el.select() : el.setSelectionRange(pos, pos); }
+}
+function render() {
+  if (!cur) return;
+  sel = Math.max(0, Math.min(sel, cur.lines.length - 1));
+  $("title").value = cur.title; $("artist").value = cur.artist;
+  $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
+  const ol = $("lines"), top = ol.scrollTop; shown = null;
+  ol.replaceChildren(...cur.lines.map((l, i) => {
+    const li = document.createElement("li"), p = document.createElement("button"), t = document.createElement("time"),
+      inp = document.createElement("input"), acts = document.createElement("span"), add = document.createElement("button"), rm = document.createElement("button");
+    p.textContent = "▶"; p.setAttribute("aria-label", "Zeile abspielen"); t.textContent = fmt(l[0].s);
+    inp.value = text(l); inp.setAttribute("aria-label", "Zeile " + (i + 1));
+    add.textContent = "+"; add.title = "Neue Zeile danach"; add.setAttribute("aria-label", add.title);
+    rm.textContent = "Löschen"; acts.className = "acts"; acts.append(add, rm);
+    p.onclick = () => { select(i); audio.currentTime = Math.max(0, l[0].s - 0.3); audio.play(); };
+    inp.onfocus = () => { select(i); if (audio.paused) { audio.currentTime = l[0].s; reveal(l[0].s); } };
+    inp.onchange = () => { if (inp.isConnected) { const v = inp.value; change(() => setText(i, v)); } };
+    inp.onkeydown = e => {
+      const at = inp.selectionStart;
+      if (e.key === "Enter") {
+        e.preventDefault(); const v = inp.value, a = v.slice(0, at).trim(), b = v.slice(at).trim();
+        inp.onchange = null;
+        if (a && b) {
+          change(() => {
+            const k = a.split(/\s+/).length; setText(i, a + " " + b);
+            const all = cur.lines[i]; cur.lines.splice(i, 1, all.slice(0, k), all.slice(k));
+          }); focusLine(i + 1, 0);
+        } else if (a) { change(() => { setText(i, v); addAfter(i); }); focusLine(i + 1, "all"); }
+        else render();
+      } else if (e.key === "Backspace" && at === 0 && inp.selectionEnd === 0 && i > 0) {
+        e.preventDefault(); const v = inp.value, n = text(cur.lines[i - 1]).length + 1; inp.onchange = null;
+        change(() => { setText(i, v); cur.lines.splice(i - 1, 2, [...cur.lines[i - 1], ...cur.lines[i]]); }); focusLine(i - 1, n);
+      } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        const n = i + (e.key === "ArrowUp" ? -1 : 1);
+        if (cur.lines[n]) { e.preventDefault(); inp.blur(); focusLine(n, 0); }
+      } else if (e.key === "Escape") { inp.value = text(cur.lines[i]); inp.blur(); }
+    };
+    add.onclick = () => { change(() => addAfter(i)); focusLine(i + 1, "all"); };
+    rm.onclick = () => change(() => cur.lines.splice(i, 1));
+    li.append(p, t, inp, acts); if (i === sel) li.className = "sel"; return li;
+  }));
+  if (!cur.lines.length) {
+    const li = document.createElement("li"), b = document.createElement("button");
+    li.style.display = "block"; b.textContent = "Erste Zeile anlegen"; b.onclick = () => { change(() => addAfter(-1)); focusLine(0, "all"); };
+    li.append(b); ol.append(li);
+  }
+  ol.scrollTop = top; lockUI();
+}
+function select(i) {
+  sel = i; [...$("lines").children].forEach((li, n) => li.classList.toggle("sel", n === i));
+}
+function nudge(d) {
+  if (!cur.lines[sel]) return;
+  const line = cur.lines[sel], [lo, hi] = bounds(sel);
+  d = d < 0 ? Math.max(d, Math.min(0, lo - line[0].s)) : Math.min(d, Math.max(0, hi - line.at(-1).e));
+  change(() => line.forEach(w => { w.s = r2(w.s + d); w.e = r2(w.e + d); }));
+}
+$("earlier").onclick = () => nudge(-0.05); $("later").onclick = () => nudge(0.05);
+
+// ---------- Zeitleiste ----------
+const span = () => +$("zoom").value, X = t => (t - start) / span() * cv.clientWidth, T = x => start + x / cv.clientWidth * span();
+const clampStart = s => Math.max(0, Math.min(s, Math.max(0, cur.duration - span())));
+function reveal(t) { if (t < start || t > start + span() * 0.8) start = clampStart(t - span() * 0.2); }
+const BOX = 98, BOXH = 40;
+function draw() {
+  const r = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * r)) cv.width = Math.round(W * r);
+  if (cv.height !== Math.round(H * r)) cv.height = Math.round(H * r);
+  cx.setTransform(r, 0, 0, r, 0, 0); cx.clearRect(0, 0, W, H);
+  cx.fillStyle = "#4d6f8f";
+  for (let x = 0; x < W; x++) {
+    const a = Math.floor(T(x) * 100), b = Math.max(a + 1, Math.floor(T(x + 1) * 100)); let m = 0;
+    for (let k = a; k < b; k++) m = Math.max(m, peaks[k] || 0);
+    const h = m / 255 * 62; if (h) cx.fillRect(x, 46 - h / 2, 1, h);
+  }
+  cx.font = "11px Helvetica Neue,Arial"; cx.textBaseline = "top";
+  const st = [0.5, 1, 2, 5].find(s => s / span() * W > 60) || 10;
+  cx.fillStyle = "#aab3bf";
+  for (let t = Math.ceil(start / st) * st; t < start + span(); t += st) { cx.fillRect(X(t), 84, 1, 6); cx.fillText(fmt(t), X(t) + 4, 82); }
+  cx.font = "14px Avenir Next,Helvetica Neue,Arial"; cx.textBaseline = "middle";
+  const now = audio.currentTime;
+  cur.lines.forEach((l, li) => l.forEach((w, wi) => {
+    const a = X(w.s), b = X(w.e); if (b < 0 || a > W) return;
+    const nextTap = tap && tap.l === li && tap.w === wi, on = now >= w.s && now < w.e;
+    cx.fillStyle = nextTap || (on && !tap) ? "#ffc93c" : li === sel ? "#44546a" : "#29313b";
+    cx.beginPath(); cx.roundRect(a + .5, BOX, Math.max(3, b - a - 1), BOXH, 4); cx.fill();
+    if (b - a > 14) {
+      cx.save(); cx.beginPath(); cx.rect(a + 2, BOX, b - a - 4, BOXH); cx.clip();
+      cx.fillStyle = nextTap || (on && !tap) ? "#1d1600" : "#f2f4f7"; cx.fillText(w.w, a + 6, BOX + BOXH / 2); cx.restore();
+    }
+  }));
+  cx.fillStyle = "#ff6b57"; cx.fillRect(X(now) - 1, 0, 2, H);
+}
+function hit(x, y) {
+  if (y < BOX - 4) return null;
+  let best = null;
+  cur.lines.forEach((l, li) => l.forEach((w, wi) => {
+    const a = X(w.s), b = X(w.e), edge = Math.min(7, (b - a) / 3);
+    if (x < a - 3 || x > b + 3) return;
+    const c = {li, wi, w, mode: x < a + edge ? "s" : x > b - edge ? "e" : "move"};
+    if (!best || (x >= a && x <= b)) best = c;
+  }));
+  return best;
+}
+cv.onpointerdown = e => {
+  if (!cur || tap || busy()) return;
+  document.activeElement?.blur?.();
+  const h = hit(e.offsetX, e.offsetY); cv.setPointerCapture(e.pointerId);
+  if (!h) { drag = {seek: true}; audio.currentTime = Math.max(0, Math.min(cur.duration, T(e.offsetX))); return; }
+  select(h.li); $("lines").children[h.li]?.scrollIntoView({block: "nearest"});
+  const all = flat(), k = all.indexOf(h.w);
+  drag = {...h, before: snap(), x: e.offsetX, s: h.w.s, e: h.w.e, prev: all[k - 1], next: all[k + 1], pe: all[k - 1]?.e, ns: all[k + 1]?.s};
+};
+cv.onpointermove = e => {
+  if (!cur) return;
+  if (!drag) { const h = hit(e.offsetX, e.offsetY); cv.style.cursor = !h ? "pointer" : h.mode === "move" ? "grab" : "ew-resize"; return; }
+  if (drag.seek) { audio.currentTime = Math.max(0, Math.min(cur.duration, T(e.offsetX))); return; }
+  const d = (e.offsetX - drag.x) / cv.clientWidth * span(), w = drag.w, {prev, next, pe, ns} = drag;
+  if (drag.mode === "move") {
+    const m = Math.max((prev ? pe : 0) - drag.s, Math.min(d, (next ? ns : cur.duration) - drag.e));
+    if ((prev ? pe : 0) - drag.s <= (next ? ns : cur.duration) - drag.e) { w.s = r2(drag.s + m); w.e = r2(drag.e + m); }
+  } else if (drag.mode === "s") {
+    w.s = r2(Math.max(prev ? prev.s + 0.04 : 0, Math.min(drag.s + d, drag.e - 0.04))); if (prev) prev.e = Math.min(pe, w.s);
+  } else {
+    w.e = r2(Math.min(next ? next.e - 0.04 : cur.duration, Math.max(drag.e + d, drag.s + 0.04))); if (next) next.s = Math.max(ns, w.e);
+  }
+};
+cv.onpointerup = cv.onpointercancel = () => { const d = drag; drag = null; if (d && !d.seek) commit(d.before); };
+cv.addEventListener("wheel", e => { if (!cur) return; e.preventDefault(); start = clampStart(start + (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / cv.clientWidth * span()); }, {passive: false});
+
+// ---------- Abspielen, Einklopfen ----------
+const toggle = () => audio.paused ? audio.play() : audio.pause();
+$("play").onclick = () => { toggle(); $("play").blur(); };
+$("track").onchange = () => { setTrack(audio.currentTime); $("track").blur(); };
+$("speed").onchange = () => { audio.playbackRate = +$("speed").value; $("speed").blur(); };
+$("zoom").onchange = () => { start = clampStart(audio.currentTime - span() * 0.3); $("zoom").blur(); };
+audio.onplay = audio.onpause = () => { $("play").textContent = audio.paused ? "Abspielen" : "Pause"; };
+audio.onended = () => { if (tap) endTap(); };
+$("tap").onclick = () => {
+  $("tap").blur(); if (tap) return endTap(); if (!cur.lines[sel]) return;
+  tap = {l: sel, w: 0, before: snap(), n: 0}; $("tapinfo").hidden = false; $("tap").textContent = "Fertig";
+  audio.currentTime = Math.max(0, cur.lines[sel][0].s - 2); audio.play(); lockUI();
+};
+function doTap() {
+  const l = cur.lines[tap.l], w = l[tap.w], t = r2(audio.currentTime), prev = l[tap.w - 1] || (tap.n ? cur.lines[tap.l - 1]?.at(-1) : null);
+  if (prev && t <= prev.s) return;
+  const d = t - w.s;
+  l.slice(tap.w).forEach(x => { x.s = r2(x.s + d); x.e = r2(x.e + d); });
+  if (prev) prev.e = l[tap.w - 1] ? t : Math.min(prev.e, t);
+  tap.n++; select(tap.l); $("lines").children[tap.l]?.scrollIntoView({block: "nearest"});
+  if (++tap.w >= l.length) { tap.l++; tap.w = 0; if (!cur.lines[tap.l]) endTap(); }
+}
+function endTap() {
+  const b = tap.before, n = tap.n; tap = null; audio.pause(); $("tapinfo").hidden = true; $("tap").textContent = "Zeiten einklopfen";
+  if (n) { let p = 0; flat().forEach(w => { w.s = r2(Math.max(w.s, p)); w.e = r2(Math.max(w.e, w.s + 0.04)); p = w.e; }); }
+  commit(b);
+}
+addEventListener("keydown", e => {
+  if (document.querySelector("dialog[open]") || !cur) return;
+  const field = ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName);
+  if (tap) { if (e.key === "Escape") { e.preventDefault(); endTap(); } else if (e.code === "Space") { e.preventDefault(); if (!e.repeat) doTap(); } return; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    if (field && e.target.closest("#lines") && e.target.value !== text(cur.lines[sel] || [])) return;
+    if (busy()) return;
+    e.preventDefault(); e.shiftKey ? step(redo, undo) : step(undo, redo);
+  } else if (e.code === "Space" && !field && e.target.tagName !== "BUTTON") { e.preventDefault(); toggle(); }
+});
+function frame() {
+  requestAnimationFrame(frame);
+  if (!cur) return;
+  const t = audio.currentTime;
+  if (!audio.paused && !drag) { if (t < start || t > start + span() * 0.75) start = clampStart(t - span() * 0.25); }
+  draw();
+  const s = `${fmt(t)} / ${fmt(cur.duration)}`; if (s !== prevTime) $("time").textContent = prevTime = s;
+  const v = view(cur.lines, t), a = v.now >= 0 ? cur.lines[v.now] : null;
+  if (a !== shown) {
+    els = buildLine($("preview"), a, true); shown = a;
+    [...$("lines").children].forEach((li, n) => li.classList.toggle("play", n === v.now));
+    if (a && !audio.paused && !tap && document.activeElement?.tagName !== "INPUT") $("lines").children[v.now]?.scrollIntoView({block: "nearest"});
+  }
+  if (a) fillLine(els, a, t);
+}
+
+// ---------- Vergleich mit dem Originaltext ----------
+let ignored = new Set(), refTimer = null, cmpDirty = false;
+const norm = w => w.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+const refLines = () => $("cref").value.split("\n").map(l => l.trim()).filter(l => l && !/^\[.*\]$/.test(l))
+  .map(l => l.split(/\s+/)).filter(l => l.some(norm));
+function wordCost(a, b) {
+  if (a === b) return 0;
+  if (!a || !b) return 0.95;
+  let p = Array.from({length: b.length + 1}, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const q = [i];
+    for (let j = 1; j <= b.length; j++) q[j] = Math.min(p[j] + 1, q[j - 1] + 1, p[j - 1] + (a[i - 1] !== b[j - 1]));
+    p = q;
+  }
+  return 0.3 + 0.65 * p[b.length] / Math.max(a.length, b.length);
+}
+function compareTexts(lines, ref) {
+  // jede erkannte Zeile sucht ihre ähnlichste Stelle im Original, egal wie oft oder in welcher Reihenfolge
+  const R = [], ends = new Set(), begins = new Set();
+  ref.forEach((l, i) => { begins.add(R.length); l.forEach(w => R.push({w, k: norm(w), l: i})); ends.add(R.length); });
+  const cache = new Map(), cost = (a, b) => {
+    const k = a + "\0" + b; let c = cache.get(k); if (c === undefined) cache.set(k, c = wordCost(a, b)); return c;
+  };
+  const used = new Array(R.length).fill(-1), items = []; let last = 0;
+  lines.forEach((line, li) => {
+    const A = line.map(w => norm(w.w)), n = A.length, m = R.length;
+    const D = [new Float64Array(m + 1)], B = [new Uint8Array(m + 1)];
+    for (let i = 1; i <= n; i++) {
+      const d = new Float64Array(m + 1), b = new Uint8Array(m + 1), p = D[i - 1]; d[0] = i; b[0] = 2;
+      for (let j = 1; j <= m; j++) {
+        const x = p[j - 1] + cost(A[i - 1], R[j - 1].k), y = p[j] + 1, z = d[j - 1] + 0.8;
+        if (x <= y && x <= z) { d[j] = x; b[j] = 1; } else if (y <= z) { d[j] = y; b[j] = 2; } else { d[j] = z; b[j] = 3; }
+      }
+      D.push(d); B.push(b);
+    }
+    const trace = j => { let i = n; while (i > 0) { const b = B[i][j]; if (b === 1) { i--; j--; } else if (b === 2) i--; else j--; } return j; };
+    let best = null;
+    for (let j = 1; j <= m; j++) {
+      const base = D[n][j]; if (best && base - 0.35 > best.score) continue;
+      const a = trace(j); if (a === j) continue;
+      // Vorliebe: direkt hinter der letzten Stelle, an Zeilengrenzen
+      const score = base - (a === last ? 0.2 : 0) - (begins.has(a) ? 0.06 : 0) - (ends.has(j) ? 0.06 : 0);
+      if (!best || score < best.score) best = {score, base, a, j};
+    }
+    const like = best ? 1 - best.base / n : 0;
+    if (!best || like < 0.5) return items.push({li, none: true});
+    last = best.j; for (let k = best.a; k < best.j; k++) if (used[k] < 0) used[k] = li;
+    items.push({li, words: R.slice(best.a, best.j).map(r => r.w), like});
+  });
+  // Originalzeilen, die nirgends vorkommen
+  const missing = []; let pos = 0, prev = -1;
+  ref.forEach((l, i) => {
+    const u = used.slice(pos, pos + l.length), hit = u.filter(x => x >= 0);
+    if (hit.length < l.length / 2) missing.push({i, words: l, after: prev});
+    if (hit.length) prev = Math.max(...hit);
+    pos += l.length;
+  });
+  return {items, missing};
+}
+function marked(p, words, other, tag) {
+  // Wörter hervorheben, die in der anderen Fassung fehlen
+  const n = words.length, m = other.length, L = Array.from({length: n + 1}, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = words[i] === other[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  let i = 0, j = 0;
+  while (i < n) {
+    const same = j < m && words[i] === other[j];
+    if (!same && j < m && L[i][j + 1] > L[i + 1][j]) { j++; continue; }
+    if (i) p.append(" ");
+    if (same) { p.append(words[i]); j++; } else { const e = document.createElement(tag); e.textContent = words[i]; p.append(e); }
+    i++;
+  }
+}
+let proposals = [];
+function renderCompare() {
+  const box = $("cright"), top = box.scrollTop, ref = refLines(); box.textContent = ""; proposals = [];
+  const head = t => { const h = document.createElement("h3"); h.textContent = t; box.append(h); };
+  const note = t => { const p = document.createElement("p"); p.textContent = t; box.append(p); };
+  const row = (li, ps, acts) => {
+    const d = document.createElement("div"), b = document.createElement("button"), mid = document.createElement("div"), o = document.createElement("div");
+    d.className = "diff"; b.textContent = "▶"; b.setAttribute("aria-label", "Stelle anhören"); b.disabled = li < 0;
+    b.onclick = () => playPart(li); mid.append(...ps); o.className = "do";
+    acts.forEach(([t, f]) => { const x = document.createElement("button"); x.textContent = t; x.onclick = f; o.append(x); });
+    d.append(b, mid, o); box.append(d);
+  };
+  $("creplace").disabled = !ref.length;
+  if (!ref.length) { $("call").disabled = true; $("cinfo").textContent = ""; note("Füg links den Originaltext ein. Hier erscheinen dann die Unterschiede."); return; }
+  const {items, missing} = compareTexts(cur.lines, ref);
+  proposals = items.filter(x => x.words && x.words.join(" ") !== text(cur.lines[x.li]) && !ignored.has(text(cur.lines[x.li]) + "\0" + x.words.join(" ")));
+  const none = items.filter(x => x.none && !ignored.has(text(cur.lines[x.li])));
+  if (proposals.length) head("Abweichungen"); else head("Alle zugeordneten Zeilen stimmen überein.");
+  proposals.forEach(x => {
+    const a = document.createElement("p"), b = document.createElement("p"), old = cur.lines[x.li].map(w => w.w);
+    marked(a, old, x.words, "del"); marked(b, x.words, old, "ins");
+    row(x.li, [a, b], [["Übernehmen", () => { cmpDirty = true; change(() => setText(x.li, x.words.join(" "))); renderCompare(); }],
+      ["Ignorieren", () => { ignored.add(old.join(" ") + "\0" + x.words.join(" ")); renderCompare(); }]]);
+  });
+  if (none.length) {
+    head("Erkannt, aber nicht im Original gefunden");
+    none.forEach(x => { const p = document.createElement("p"); p.textContent = text(cur.lines[x.li]);
+      row(x.li, [p], [["Löschen", () => { cmpDirty = true; change(() => cur.lines.splice(x.li, 1)); renderCompare(); }], ["Behalten", () => { ignored.add(p.textContent); renderCompare(); }]]); });
+  }
+  const miss = missing.filter(x => !ignored.has("+" + x.words.join(" ")));
+  if (miss.length) {
+    head("Im Original, aber nicht im Song erkannt"); note("In einem Remix fehlen oft Strophen. Füg nur ein, was wirklich gesungen wird.");
+    miss.forEach(x => { const p = document.createElement("p"); p.textContent = x.words.join(" ");
+      row(x.after, [p], [["Einfügen", () => { cmpDirty = true; change(() => insertWords(x.after, x.words)); renderCompare(); }], ["Ignorieren", () => { ignored.add("+" + p.textContent); renderCompare(); }]]); });
+  }
+  $("call").disabled = !proposals.length;
+  $("cinfo").textContent = `${proposals.length} ${proposals.length === 1 ? "Abweichung" : "Abweichungen"}`;
+  box.scrollTop = top;
+}
+let partEnd = null;
+function playPart(li) {
+  const l = cur.lines[li]; if (!l) return;
+  audio.currentTime = Math.max(0, l[0].s - 0.3); partEnd = l.at(-1).e + 0.4; audio.play();
+}
+audio.ontimeupdate = () => { if (partEnd !== null && audio.currentTime >= partEnd) { partEnd = null; if ($("dcmp").open) audio.pause(); } };
+function insertWords(i, words) {
+  addAfter(i);
+  const l = cur.lines[i + 1], s = l[0].s, hi = cur.lines[i + 2] ? cur.lines[i + 2][0].s : cur.duration;
+  const e = Math.max(l[0].e, Math.min(hi, s + 0.35 * words.length)), d = (e - s) / words.length;
+  cur.lines[i + 1] = words.map((w, k) => ({w, s: r2(s + d * k), e: r2(s + d * (k + 1))}));
+}
+const saveRef = async () => { clearTimeout(refTimer); refTimer = null; if (cur) await post("/reference", {id: cur.id, text: $("cref").value}); };
+$("compare").onclick = async () => {
+  try {
+    const id = cur.id, d = await api("/reference?id=" + encodeURIComponent(id)); if (!cur || cur.id !== id) return;
+    audio.pause(); ignored = new Set(); cmpDirty = false; $("cref").value = d.text; renderCompare(); $("dcmp").showModal(); if (!d.text) $("cref").focus();
+  } catch (e) { oops(e); }
+};
+$("cref").oninput = () => { clearTimeout(refTimer); refTimer = setTimeout(() => { renderCompare(); saveRef().catch(oops); }, 400); };
+$("cweb").onclick = () => {
+  const q = [cur.artist, cur.title.replace(/^\s*\d{2,3}\s+/, "").replace(/\([^)]*\)?/g, "")].join(" ").trim();
+  if (NATIVE) post("/web", {q: q + " lyrics"}).catch(oops);
+  else window.open("https://www.google.com/search?q=" + encodeURIComponent(q + " lyrics"), "_blank", "noopener");
+};
+$("cpaste").onclick = async () => {
+  let t = "";
+  try { t = NATIVE ? (await post("/clipboard", {})).text : await navigator.clipboard.readText(); } catch (e) { return ask("Zwischenablage nicht lesbar", "Der Browser hat den Zugriff nicht erlaubt. Klick in das Textfeld und drück Cmd + V.", "OK", false); }
+  if (!t.trim()) return ask("Nichts kopiert", "Markiere den Songtext auf der Website, drück Cmd + C und klick dann noch einmal hier.", "OK", false);
+  if ($("cref").value.trim() && $("cref").value !== t && !await ask("Originaltext ersetzen?", "Der bisher eingefügte Text wird durch den kopierten ersetzt.", "Ersetzen")) return;
+  $("cref").value = t; $("cref").dispatchEvent(new Event("input"));
+};
+$("call").onclick = () => { cmpDirty = true; const p = proposals; change(() => p.forEach(x => setText(x.li, x.words.join(" ")))); renderCompare(); };
+$("creplace").onclick = async () => {
+  if (!await ask("Ganzen Text ersetzen?", "Dein Text wird komplett durch das Original ersetzt, danach werden die Zeiten neu berechnet. Das passt nur, wenn im Song genau dieser Text gesungen wird, also eher nicht bei Remixen.", "Ersetzen")) return;
+  try {
+    const ref = refLines(), d = cur.duration / ref.length;
+    change(() => { cur.lines = ref.map((l, i) => l.map((w, k) => ({w, s: r2(d * (i + k / l.length)), e: r2(d * (i + (k + 1) / l.length))}))); });
+    cmpDirty = false; $("dcmp").close(); await flush(); await post("/realign", {id: cur.id}); await pollJobs(true);
+  } catch (e) { oops(e); }
+};
+$("cclose").onclick = () => $("dcmp").close();
+$("dcmp").onclose = async () => {
+  partEnd = null; audio.pause(); if (refTimer) saveRef().catch(oops);
+  if (cmpDirty) { cmpDirty = false; if (await ask("Zeiten neu berechnen?", "Du hast Wörter geändert. Die Zeiten lassen sich jetzt automatisch genau an den neuen Text anpassen. Von Hand gesetzte Zeiten werden dabei ersetzt.", "Neu berechnen")) startRealign(); }
+};
+
+// ---------- Import und Aufträge ----------
+const busy = () => !!cur && jobs.some(j => j.song === cur.id && ["wartet", "läuft"].includes(j.state));
+function lockUI() {
+  const b = busy();
+  for (const id of ["realign", "compare", "del", "title", "artist", "earlier", "later"]) $(id).disabled = b || !!tap;
+  $("tap").disabled = b; $("undo").disabled = b || !!tap || !undo.length; $("redo").disabled = b || !!tap || !redo.length;
+  $("lines").inert = b || !!tap;
+}
+function pick(list) {
+  files = [...list].filter(f => /\.(mp3|wav|aiff?|flac|m4a|aac|ogg)$/i.test(f.name));
+  if (!files.length) return list.length && oops(new Error("Das ist keine Audiodatei. Möglich sind MP3, WAV, AIFF, FLAC und M4A."));
+  $("ifiles").replaceChildren(...files.map(f => { const li = document.createElement("li"); li.textContent = f.name; return li; }));
+  $("itextl").hidden = files.length > 1; $("itext").value = ""; $("dimport").returnValue = "no"; $("dimport").showModal();
+}
+$("drop").onclick = async () => {
+  if (!NATIVE) return $("file").click();
+  try { const l = await post("/pick", {kind: "audio"}); if (l.length) pick(l); } catch (e) { oops(e); }
+};
+$("file").onchange = () => { pick($("file").files); $("file").value = ""; };
+let depth = 0;
+addEventListener("dragenter", () => { depth++; $("drop").classList.add("over"); });
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; $("drop").classList.remove("over"); } });
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => { e.preventDefault(); depth = 0; $("drop").classList.remove("over"); if (!document.querySelector("dialog[open]")) pick(e.dataTransfer.files); });
+$("dimport").onclose = async () => {
+  if ($("dimport").returnValue !== "yes") return;
+  const text = files.length === 1 ? $("itext").value : "", language = $("ilang").value;
+  try {
+    for (const f of files) {
+      const {token} = f.token ? f : await api("/upload?name=" + encodeURIComponent(f.name), {method: "PUT", body: f});
+      await post("/import", {token, text, language}); await pollJobs(true);
+    }
+  } catch (e) { oops(e); }
+};
+$("realign").onclick = async () => {
+  if (!cur.lines.length) return;
+  if (!await ask("Zeiten neu berechnen?", "Alle Zeiten werden automatisch an deinen Text angepasst. Von Hand gesetzte Zeiten werden ersetzt.", "Neu berechnen")) return;
+  startRealign();
+};
+async function startRealign() {
+  try { await flush(); undo.push(snap()); await post("/realign", {id: cur.id}); await pollJobs(true); } catch (e) { oops(e); }
+}
+$("del").onclick = async () => {
+  if (!await ask("Song löschen?", `„${cur.title}“ wird in den Ordner „_Papierkorb“ in deinem Karaoke-Ordner verschoben.`, "Löschen")) return;
+  try {
+    await flush(); await post("/delete", {id: cur.id}); audio.pause(); audio.removeAttribute("src"); cur = null;
+    $("editor").hidden = true; $("empty").hidden = false; await loadSongs();
+  } catch (e) { oops(e); }
+};
+let misses = 0, gone = false;
+function alive(ok) {
+  if (gone) return;
+  misses = ok ? 0 : misses + 1;
+  const dead = misses >= 3, stuck = jobs.some(j => j.stuck), work = jobs.some(j => j.state === "läuft");
+  $("dead").hidden = !dead;
+  $("alive").className = dead ? "dead" : stuck ? "warn" : "";
+  const t = dead ? "Programm antwortet nicht" : stuck ? "Verarbeitung hängt" : work ? "Programm läuft, verarbeitet Song" : "Programm läuft";
+  if ($("alive").textContent !== t) $("alive").textContent = t;
+}
+let report = "";
+$("alive").onclick = async () => {
+  const rows = [];
+  try {
+    const d = await api("/status", {signal: AbortSignal.timeout(5000)});
+    rows.push(["Programm", `läuft seit ${Math.floor(d.uptime / 3600)} Std. ${Math.floor(d.uptime / 60) % 60} Min.`], ["Version", d.version], ["Songs", `${d.songs} in ${d.folder}`], ["Freier Speicher", `${d.free} GB`]);
+    $("update").hidden = !d.updates;
+    $("log").textContent = d.log || "Keine Fehler oder Meldungen.";
+  } catch (e) { rows.push(["Programm", "antwortet nicht. Bitte neu starten."]); $("log").textContent = "Protokoll: DJ Karaoke Studio/Programm/protokoll.txt"; }
+  rows.push(["Verarbeitung", jobs.filter(j => ["wartet", "läuft"].includes(j.state)).map(j => `${j.name}: ${j.message}`).join("; ") || "nichts zu tun"], ["XDJ", $("xdj").textContent]);
+  $("slist").replaceChildren(...rows.flatMap(([a, b]) => { const x = document.createElement("dt"), y = document.createElement("dd"); x.textContent = a; y.textContent = b; return [x, y]; }));
+  report = rows.map(r => r.join(": ")).join("\n") + "\n\n" + $("log").textContent;
+  if (!$("dstat").open) $("dstat").showModal();
+};
+$("scopy").onclick = async () => { try { NATIVE ? await post("/clipboard", {text: report}) : await navigator.clipboard.writeText(report); $("scopy").textContent = "Kopiert"; } catch (e) { $("scopy").textContent = "Kopieren nicht möglich"; } setTimeout(() => { $("scopy").textContent = "Bericht kopieren"; }, 1500); };
+$("update").onclick = async () => {
+  const b = $("update"); b.disabled = true; b.textContent = "Suche ...";
+  try {
+    const u = await post("/update-check", {});
+    if (!u.newer) return void await ask("Alles aktuell", `Du hast Version ${u.current}, das ist die neueste.`, "OK", false);
+    if (jobs.some(j => ["wartet", "läuft"].includes(j.state))) return void await ask(`Version ${u.latest} ist da`, "Es wird noch ein Song verarbeitet. Bitte aktualisiere danach.", "OK", false);
+    if (!await ask(`Version ${u.latest} installieren?`, `Du hast Version ${u.current}. DJ Karaoke Studio startet danach neu. Songs und Texte bleiben erhalten.`, "Installieren")) return;
+    b.textContent = "Installiere ..."; await flush(); await post("/update", {}); gone = true;
+  } catch (e) { await oops(e); } finally { b.disabled = false; b.textContent = "Nach Updates suchen"; }
+};
+$("sclose").onclick = () => $("dstat").close();
+async function pollJobs(once) {
+  try {
+    jobs = await api("/jobs", {signal: AbortSignal.timeout(5000)}); alive(true);
+    if (firstPoll) { firstPoll = false; jobs.forEach(j => j.state === "fertig" && known.add(j.id)); }
+    $("jobs").replaceChildren(...jobs.filter(j => j.state !== "fertig").map(j => {
+      const d = document.createElement("div"), b = document.createElement("b"), r = document.createElement("div"), s = document.createElement("span"), x = document.createElement("button");
+      d.className = "job " + (j.stuck ? "fehler" : j.state); b.textContent = b.title = j.name; r.className = "row"; s.textContent = j.message + (j.seconds != null ? ` · ${Math.floor(j.seconds / 60)}:${String(j.seconds % 60).padStart(2, "0")} min` : "");
+      const active = ["wartet", "läuft"].includes(j.state); x.textContent = active ? "Abbrechen" : "Ausblenden";
+      x.onclick = () => post("/job-remove", {id: j.id}).then(() => pollJobs(true)).catch(oops);
+      r.append(s, x); d.append(b, r);
+      if (j.state === "läuft") { const p = document.createElement("progress"); p.max = 100; if (j.percent != null) p.value = j.percent; d.append(p); }
+      return d;
+    }));
+    for (const j of jobs) if (j.state === "fertig" && !known.has(j.id)) {
+      known.add(j.id); await loadSongs();
+      if (cur && cur.id === j.song) await openSong(j.song, true); else if (!cur) await openSong(j.song);
+    }
+    // Fertige verschwinden aus der Liste, sobald der Song links erschienen ist. Fehler bleiben stehen.
+    for (const j of jobs) if (j.state === "fertig" && known.has(j.id)) await post("/job-remove", {id: j.id});
+    if (cur) lockUI();
+  } catch (e) { if (["TypeError", "TimeoutError", "AbortError"].includes(e.name)) alive(false); }
+  if (!once && $("jobs")) setTimeout(pollJobs, 700);
+}
+// ---------- XDJ, Anzeige, Beenden ----------
+async function pollXdj() {
+  if (!$("xdj")) return;
+  let s;
+  try {
+    const all = Object.values((await api("/state")).players || {}), p = all.filter(x => x.track);
+    s = p.length ? "XDJ verbunden: " + p.map(x => `Player ${x.number} ${x["is-playing"] ? "spielt" : "gestoppt"}${findSong(songs, x.track).song ? ", Text da" : ", kein Text"}`).join(" · ")
+      : all.length ? "XDJ verbunden, kein Track geladen" : "Beat Link Trigger läuft, kein XDJ gefunden";
+  } catch (e) { s = "XDJ nicht verbunden. In Beat Link Trigger: Network → OBS Overlay Web Server → Run"; }
+  if (!$("xdj")) return;
+  if (misses >= 3) s = "XDJ: unbekannt";
+  if ($("xdj").textContent !== s) $("xdj").textContent = s;
+  setTimeout(pollXdj, 2000);
+}
+$("show").onclick = () => NATIVE ? post("/display", {}).catch(oops) : window.open("/anzeige", "karaoke-anzeige", "width=1280,height=720");
+const bgDone = () => ask("Hintergrund gespeichert", "Das Bild erscheint gleich in der Anzeige.", "OK", false);
+$("bgbtn").onclick = async () => {
+  if (!NATIVE) return $("bgfile").click();
+  try { if ((await post("/pick", {kind: "bild"})).length) bgDone(); } catch (e) { oops(e); }
+};
+$("bgfile").onchange = async () => {
+  const f = $("bgfile").files[0]; $("bgfile").value = ""; if (!f) return;
+  try { await api("/background?name=" + encodeURIComponent(f.name), {method: "PUT", body: f}); bgDone(); } catch (e) { oops(e); }
+};
+$("help").onclick = () => $("dhelp").showModal();
+async function closeApp() {
+  // wird auch vom roten Schließen-Knopf des Fensters aufgerufen
+  if (tap) endTap();
+  document.activeElement?.blur?.();
+  flush().catch(() => {});
+  const run = jobs.some(j => ["wartet", "läuft"].includes(j.state));
+  if (run || !NATIVE) {
+    document.querySelectorAll("dialog[open]").forEach(d => d.close("no"));
+    if (!await ask("DJ Karaoke Studio beenden?", run ? "Es wird noch ein Song verarbeitet, das wird abgebrochen. Auch die Beamer-Anzeige stoppt." : "Auch die Beamer-Anzeige stoppt.", "Beenden")) return;
+  }
+  try { await flush(); await post("/quit", {}); gone = true; } catch (e) { return oops(e); }
+  if (NATIVE) return;
+  document.body.textContent = "DJ Karaoke Studio ist beendet. Du kannst dieses Fenster schließen."; document.body.style.cssText = "display:grid;place-items:center";
+  cur = null;
+}
+$("quit").onclick = closeApp;
+loadSongs().catch(oops); pollJobs(); pollXdj(); frame();
+</script></body></html>"""
+
+DISPLAY = r"""<!DOCTYPE html>
+<html lang="de"><head><meta charset="utf-8"><title>Karaoke</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#0b0d10;color:#fff;
+  font-family:"Avenir Next","Helvetica Neue",Arial,sans-serif}
+#bg{position:fixed;inset:0;background:center/cover no-repeat}
+#bg.on::after{content:"";position:absolute;inset:0;background:#000;opacity:0;transition:opacity .5s}
+#bg.dim::after{opacity:.6}
+#stage{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;
+  align-items:center;text-align:center;gap:5vh;padding:4vh 5vw}
+#dots{height:3vh;display:flex;gap:1.6vw}
+#dots i{width:3vh;height:3vh;border-radius:50%;background:#ffc93c}
+.line{font-weight:700;line-height:1.25;text-shadow:0 .03em .15em rgba(0,0,0,.8)}
+#now{font-size:min(7.2vw,13vh);min-height:1.25em}
+#next{font-size:min(4.2vw,7.5vh);min-height:1.25em;color:#b9c0ca}
+.w{position:relative;display:inline-block;white-space:pre}
+.w b{position:absolute;left:0;top:0;color:#ffc93c;font-weight:inherit;white-space:pre;
+  clip-path:inset(-20% 100% -20% 0)}
+#panel{position:fixed;left:16px;bottom:16px;max-width:min(560px,calc(100vw - 32px));
+  background:#171b21;border:1px solid #39414c;border-radius:8px;padding:14px 16px;
+  font-size:15px;line-height:1.5}
+#panel[hidden]{display:none}
+#panel p+p{margin-top:6px}
+#panel .keys{color:#b9c0ca;font-size:14px}
+#test{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+#test select,#test button{font:inherit;color:#fff;background:#262d36;border:1px solid #4a5461;
+  border-radius:6px;padding:6px 10px;max-width:100%}
+#toast{position:fixed;top:16px;right:16px;background:#171b21;border-radius:8px;padding:8px 14px;
+  font-size:18px;opacity:0;transition:opacity .3s}
+#toast.on{opacity:1}
+body.full{cursor:none}
+audio{width:100%;margin-top:10px}
+</style></head><body>
+<div id="bg"></div>
+<div id="stage"><div id="dots"></div><div id="now" class="line"></div><div id="next" class="line"></div></div>
+<div id="panel">
+  <p id="status">Verbinde ...</p>
+  <p class="keys">F Vollbild · I dieses Feld · ← → Text später/früher · A automatisch · 1–4 fester Player</p>
+  <div id="test"><select id="song" aria-label="Song zum Testen"></select>
+    <button id="tplay">Ohne XDJ testen</button><button id="tstop" hidden>Test beenden</button></div>
+  <audio id="audio" controls hidden></audio>
+</div>
+<div id="toast"></div>
+<script src="/shared.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let songs = [], offset = 0, deck = 0, testing = null;
+let cur = null, clock = {pos: 0, at: 0, rate: 0};
+let shownNow = null, shownNext = null, wordEls = [];
+
+// ---------- Zuordnung ----------
+function pickPlayer(state) {
+  const all = Object.values(state.players || {});
+  if (deck) return all.find(p => p.number === deck);
+  const loaded = all.filter(p => p.track);
+  return loaded.find(p => p["is-playing"] && p["is-tempo-master"]) ||
+         loaded.find(p => p["is-playing"]) ||
+         loaded.find(p => p["is-tempo-master"]) || loaded[0];
+}
+
+// ---------- Uhr ----------
+const position = () => testing ? $("audio").currentTime
+  : clock.pos + (performance.now() - clock.at) / 1000 * clock.rate;
+function sync(pos, rate, at) {
+  const now = performance.now();
+  const measured = pos + (now - at) / 1000 * rate;
+  const err = measured - position();
+  // kleine Abweichungen sanft ausgleichen, Sprünge sofort übernehmen
+  const p = (rate === 0 || clock.rate === 0 || Math.abs(err) > 0.25)
+    ? measured : position() + err * 0.2;
+  clock = {pos: p, at: now, rate};
+}
+async function poll() {
+  if (!testing) {
+    try {
+      const t0 = performance.now();
+      const r = await fetch("/state", {cache: "no-store"});
+      const t1 = performance.now();
+      if (!r.ok) throw 0;
+      const state = await r.json();
+      if (!testing) apply(state, (t0 + t1) / 2);
+    } catch (e) {
+      if (!testing) {
+        clock = {pos: position(), at: performance.now(), rate: 0};
+        status("Keine Verbindung zu Beat Link Trigger. Läuft dort der „OBS Overlay Web Server“ (Häkchen bei Run)?");
+      }
+    }
+  }
+  setTimeout(poll, 100);
+}
+function apply(state, at) {
+  const p = pickPlayer(state);
+  if (!p || !p.track) { cur = null; status(deck ? `Player ${deck}: kein Track geladen` : "Verbunden, aber kein Track geladen."); return; }
+  const m = findSong(songs, p.track);
+  cur = m.song || null;
+  const tp = p["time-played"];
+  const rate = p["is-playing"] ? (p["pitch-multiplier"] || 1) * (p["is-playing-backwards"] ? -1 : 1) : 0;
+  if (tp) sync(tp["raw-milliseconds"] / 1000, rate, at);
+  const s = Math.max(0, position());
+  const time = tp ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "keine Zeitangabe vom Player";
+  const txt = !cur ? (m.wrongLength ? "Text vorhanden, aber für eine Fassung mit anderer Länge" : "kein Text im Karaoke-Ordner")
+    : "Text gefunden";
+  if (!tp) cur = null;
+  status(`Player ${p.number}: ${p.track.title} · ${time} · ${txt}`);
+}
+function status(s) { if ($("status").textContent !== s) $("status").textContent = s; }
+
+// ---------- Text ----------
+function frame() {
+  const lines = cur ? cur.lines : [];
+  const t = position() + offset;
+  const v = lines.length ? view(lines, t) : {now: -1, next: -1};
+  const a = v.now >= 0 ? lines[v.now] : null, b = v.next >= 0 ? lines[v.next] : null;
+  if (a !== shownNow) { wordEls = buildLine($("now"), a, true); shownNow = a; }
+  if (b !== shownNext) { buildLine($("next"), b, false); shownNext = b; }
+  if (a) fillLine(wordEls, a, t);
+  const d = v.dots || 0;
+  while ($("dots").children.length < d) $("dots").append(document.createElement("i"));
+  while ($("dots").children.length > d) $("dots").lastChild.remove();
+  $("bg").classList.toggle("dim", !!a);
+  requestAnimationFrame(frame);
+}
+
+// ---------- Bedienung ----------
+let toastTimer;
+function toast(s) {
+  $("toast").textContent = s; $("toast").classList.add("on");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 1200);
+}
+const save = () => fetch("/offset", {method: "POST", body: JSON.stringify(offset)}).catch(() => {});
+addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || ["SELECT", "AUDIO"].includes(e.target.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (/^[fia1-4]$/.test(k)) e.preventDefault();
+  if (NATIVE && (k === "f" || (k === "escape" && document.body.classList.contains("full")))) { e.preventDefault(); fetch("/fullscreen", {method: "POST", body: "{}"}); }
+  else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (k === "i") $("panel").hidden = !$("panel").hidden;
+  else if (k === "arrowright" || k === "arrowleft") {
+    e.preventDefault();
+    offset = Math.round((offset + (k === "arrowright" ? 0.05 : -0.05)) * 100) / 100;
+    toast("Text " + (offset === 0 ? "ohne Versatz" : `${Math.abs(offset).toFixed(2).replace(".", ",")} s ${offset > 0 ? "früher" : "später"}`));
+    save();
+  }
+  else if (k === "a") { deck = 0; toast("Player automatisch"); }
+  else if (/^[1-4]$/.test(k)) { deck = +k; toast("Player " + k); }
+});
+let lock;
+if (NATIVE) {
+  // auch der grüne Knopf des Fensters schaltet auf Vollbild
+  const check = () => {
+    const on = innerHeight >= screen.height - 40 && innerWidth >= screen.width - 2;
+    if (on !== document.body.classList.contains("full")) { document.body.classList.toggle("full", on); $("panel").hidden = on; }
+  };
+  addEventListener("resize", check); setInterval(check, 1000);
+}
+document.addEventListener("fullscreenchange", async () => {
+  const on = !!document.fullscreenElement;
+  document.body.classList.toggle("full", on);
+  $("panel").hidden = on;
+  try { if (on) lock = await navigator.wakeLock.request("screen"); else if (lock) await lock.release(); } catch (e) {}
+});
+$("tplay").onclick = () => {
+  const s = songs.find(x => x.id === $("song").value);
+  if (!s) return;
+  testing = s; cur = s;
+  $("audio").src = "/audio?id=" + encodeURIComponent(s.id);
+  $("audio").hidden = false; $("tstop").hidden = false;
+  $("audio").play(); status("Test: " + s.title);
+  $("tplay").blur();
+};
+$("tstop").onclick = () => {
+  $("audio").pause(); $("audio").hidden = true; $("tstop").hidden = true;
+  testing = null; cur = null; clock = {pos: 0, at: performance.now(), rate: 0};
+  $("tstop").blur();
+};
+async function loadSongs() {
+  try {
+    const d = await (await fetch("/songs", {cache: "no-store"})).json();
+    if (JSON.stringify(d.songs) !== JSON.stringify(songs)) {
+      const old = $("song").value;
+      songs = d.songs;
+      $("song").textContent = "";
+      songs.forEach(s => $("song").append(new Option((s.artist ? s.artist + " – " : "") + s.title, s.id)));
+      if (songs.some(s => s.id === old)) $("song").value = old;
+      if (testing) { testing = songs.find(s => s.id === testing.id) || testing; cur = testing; }
+    }
+    $("bg").classList.toggle("on", !!d.background);
+    const url = d.background ? `url("/background?v=${d.background}")` : "";
+    if ($("bg").dataset.v !== url) { $("bg").style.backgroundImage = url; $("bg").dataset.v = url; }
+    return d;
+  } catch (e) {}
+}
+loadSongs().then(d => { if (d) offset = d.offset; poll(); frame(); });
+setInterval(loadSongs, 2000);
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    main()

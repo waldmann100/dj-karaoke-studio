@@ -1,0 +1,12 @@
+# Keine Musik und keine Songtexte hochladen
+*.mp3
+*.wav
+*.aif
+*.aiff
+*.flac
+*.m4a
+*.lrc
+Songs/
+Modelle/
+__pycache__/
+.DS_Store
