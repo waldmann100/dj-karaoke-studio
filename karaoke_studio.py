@@ -227,6 +227,22 @@ def anchor_lines(rows, heard):
     return out
 
 
+def judge(words, heard):
+    """Prüft eine Zeile ohne sicheren Treffer: "" passt, "u" unsicher, "x" nicht im Song."""
+    from difflib import SequenceMatcher
+    spans = [w["e"] - w["s"] for w in words]
+    gaps = [b["s"] - a["e"] for a, b in zip(words, words[1:])]
+    if sum(d < 0.03 for d in spans) > len(words) / 4 or max(spans) > 3 or max(gaps, default=0) > 2.5:
+        return "x"
+    start, end = words[0]["s"], words[-1]["e"]
+    there = [h["w"] for h in heard if start - 0.1 <= (h["s"] + h["e"]) / 2 <= end + 0.1]
+    if not there:
+        return "u"
+    a, b = ("".join(c for c in " ".join(x).lower() if c.isalnum()) for x in (there, [w["w"] for w in words]))
+    r = SequenceMatcher(None, a, b, autojunk=False).ratio()
+    return "" if r >= 0.65 else "u" if r >= 0.4 else "x"
+
+
 def fit_text(model, audio, text, heard, language):
     """Setzt den vorgegebenen Text auf die Stellen, an denen er wirklich zu hören ist."""
     rows = [l.split() for l in text.splitlines() if l.split()]
@@ -258,17 +274,20 @@ def fit_text(model, audio, text, heard, language):
                 flat = [{**w, "s": round(min(hi, w["s"] + lo), 2), "e": round(min(hi, w["e"] + lo), 2)} for w in flat]
             else:
                 flat = None
-        if not flat:
-            hi = max(lo, min(hi, lo + 0.35 * count))
-            step = (hi - lo) / count
-            flat = [{"s": round(lo + step * c, 2), "e": round(lo + step * (c + 1), 2)} for c in range(count)]
         for k, row in enumerate(group):
-            part, flat = flat[:len(row)], flat[len(row):]
-            out[n + k] = [{"w": w, "s": x["s"], "e": x["e"]} for w, x in zip(row, part)]
-            out[n + k][0]["m"] = "u"                      # im Editor als unsicher markieren
+            part = flat[:len(row)] if flat else None
+            flat = flat[len(row):] if flat else None
+            words = [{"w": w, "s": x["s"], "e": x["e"]} for w, x in zip(row, part)] if part else None
+            mark = judge(words, heard) if words else "x"
+            if mark == "x":
+                # wird in dieser Fassung offenbar nicht gesungen: behalten, aber nicht anzeigen
+                words = [{"w": w, "s": round(lo, 2), "e": round(lo, 2)} for w in row]
+            if mark:
+                words[0]["m"] = mark
+            out[n + k] = words
         n = z
     last = 0.0
-    for w in (w for l in out for w in l):
+    for w in (w for l in out if l[0].get("m") != "x" for w in l):
         w["s"] = max(w["s"], last)
         w["e"] = last = max(w["e"], w["s"])
     return out
@@ -296,11 +315,11 @@ def recognise(vocal_wav, text, language, model_name):
     # im Text stehen, nicht fälschlich auf der nächsten Textzeile.
     result = model.transcribe(audio, language=language, fp16=False, condition_on_previous_text=False)
     segments = result.segments if result is not None else []
+    heard = [w for seg in segments for w in words_of(seg)]
     if text:
-        heard = [w for seg in segments for w in words_of(seg)]
         lines = fit_text(model, audio, text, heard, language)
         if lines:
-            return lines, language
+            return lines, language, heard
         # kaum etwas wiedererkannt: ganzen Text auf den ganzen Song legen
         result = model.align(audio, text, language=language, original_split=True)
         segments = result.segments if result is not None else []
@@ -313,7 +332,7 @@ def recognise(vocal_wav, text, language, model_name):
     if text:
         for l in lines:
             l[0]["m"] = "u"
-    return lines, language
+    return lines, language, heard
 
 
 def stamp(t):
@@ -321,7 +340,7 @@ def stamp(t):
     return f"{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
-def write_outputs(base, title, artist, language, duration, lines):
+def write_outputs(base, title, artist, language, duration, lines, heard=(), skip=()):
     def path(ext):
         return base.with_name(base.name + ext)
 
@@ -329,10 +348,13 @@ def write_outputs(base, title, artist, language, duration, lines):
     part = path(".json.neu")
     part.write_text(json.dumps(
         {"title": title, "artist": artist, "language": language,
-         "duration": round(duration, 2), "lines": lines},
+         "duration": round(duration, 2), "lines": lines,
+         "heard": list(heard), "skip": list(skip)},
         ensure_ascii=False, indent=1), encoding="utf-8")
     part.replace(path(".json"))
 
+    every = lines
+    lines = [l for l in lines if l[0].get("m") != "x"]      # nicht gesungene Zeilen weglassen
     lrc = [f"[ti:{title}]", f"[ar:{artist}]"]
     for ws in lines:
         lrc.append(f"[{stamp(ws[0]['s'])}]" +
@@ -348,7 +370,7 @@ def write_outputs(base, title, artist, language, duration, lines):
                 out.writerow([f"{w['s']:.2f}", f"{w['e']:.2f}", w["w"], n])
 
     path(".txt").write_text(
-        "\n".join(" ".join(w["w"] for w in ws) for ws in lines) + "\n", encoding="utf-8")
+        "\n".join(" ".join(w["w"] for w in ws) for ws in every) + "\n", encoding="utf-8")
 
 
 # ---------- Verarbeitung (läuft als eigener Prozess) ----------
@@ -385,12 +407,12 @@ def work(a):
         print("STUFE " + ("Passe Zeiten an" if text else "Erkenne Text"), flush=True)
         mono = Path(tmp) / "vocals16k.wav"
         decode(vocal_file, mono, 16000, 1)
-        lines, language = recognise(mono, text, language, a.modell)
-    write_outputs(base, title, artist, language, duration, lines)
+        lines, language, heard = recognise(mono, text, language, a.modell)
+    write_outputs(base, title, artist, language, duration, lines, heard)
     print("SONG " + base.name, flush=True)
 
 
-VERSION = "2.7"
+VERSION = "2.8"
 REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
 LOG = collections.deque(maxlen=200)
 
@@ -558,6 +580,7 @@ class Library:
                         self.cache[p] = (stamp, {
                             "id": p.stem, "title": d["title"], "artist": d.get("artist") or "",
                             "duration": d["duration"], "language": d.get("language") or "",
+                            "heard": d.get("heard") or [], "skip": d.get("skip") or [],
                             "lines": sorted((l for l in d["lines"] if l), key=lambda l: l[0]["s"])})
                     out.append(self.cache[p][1])
                 except (OSError, ValueError, KeyError, TypeError) as e:
@@ -576,7 +599,7 @@ class Library:
             lines = []
             for line in d["lines"]:
                 words = [{"w": " ".join(str(w["w"]).split()), "s": round(float(w["s"]), 2),
-                          "e": round(float(w["e"]), 2), **({"m": w["m"]} if w.get("m") in ("u", "k") else {})}
+                          "e": round(float(w["e"]), 2), **({"m": w["m"]} if w.get("m") in ("u", "k", "x") else {})}
                          for w in line]
                 words = [w for w in words if w["w"]]
                 if any(not 0 <= w["s"] <= w["e"] < 1e5 for w in words):
@@ -584,7 +607,8 @@ class Library:
                 if words:
                     lines.append(words)
             write_outputs(self.path(d["id"], ""), str(d["title"]).strip() or old["title"],
-                          str(d["artist"]).strip(), old["language"], old["duration"], lines)
+                          str(d["artist"]).strip(), old["language"], old["duration"], lines, old["heard"],
+                          [round(float(x), 2) for x in d.get("skip", old["skip"])])
 
     def delete(self, sid):
         with self.lock:
@@ -1704,6 +1728,10 @@ main{display:flex;flex-direction:column;min-height:0;min-width:0}
 #lines li:hover input,#lines input:focus{border-color:var(--line);background:#0b0e12}
 #lines li button{padding:3px 8px;background:none;border-color:transparent;color:var(--soft)}
 #lines li button:hover{border-color:var(--line);color:var(--text)}
+#lines li.off input{color:var(--soft);text-decoration:line-through}
+#lines li.extra{border:1px dashed #56616e;margin:3px 0}#lines li.extra p{padding:4px 10px;color:var(--soft)}#lines li.extra b{color:var(--text);font-weight:600}
+#lines li.extra button.add{color:var(--ok)}
+#todo{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 20px;border-top:1px solid var(--line)}#todo p{margin-right:auto;color:var(--soft)}
 #lines .check{color:var(--hot);border-color:#6b5a1e;font-size:13px}
 #lines .acts{visibility:hidden}
 #lines li:hover .acts,#lines li.sel .acts,#lines li:focus-within .acts{visibility:visible}
@@ -1775,6 +1803,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
       <button id="tap">Zeiten einklopfen</button><button id="realign">Zeiten neu berechnen</button><button id="compare">Mit Original vergleichen</button><button id="help">Hilfe</button>
     </div>
     <div id="tapinfo" hidden>Drück die <b>Leertaste</b> genau dann, wenn das markierte Wort beginnt. <b>Esc</b> beendet und übernimmt die Zeiten.</div>
+    <div id="todo" hidden><p id="todotext"></p><button id="nextcheck">Nächste prüfen</button><button id="addheard">Alle gehörten Stellen einfügen</button><button id="deloff">Nicht gesungene Zeilen löschen</button></div>
     <ol id="lines"></ol>
   </section>
 </main>
@@ -1802,6 +1831,8 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <dt>Einklopfen</dt><dd>Startet 2 Sekunden vor der markierten Zeile. Tempo 75 % macht es leichter.</dd>
   <dt>Vergleichen</dt><dd>Originaltext einfügen: Du siehst Zeile für Zeile, was abweicht, und übernimmst nur, was stimmt.</dd>
   <dt>Zeit prüfen</dt><dd>Steht an Zeilen, die im Gesang nicht sicher wiedergefunden wurden. Kurz anhören und bei Bedarf einklopfen.</dd>
+  <dt>Ohne Text</dt><dd>Gestrichelte Zeilen zeigen Gesang, zu dem kein Text da ist. „Einfügen“ legt dort eine Zeile an, die du ändern kannst.</dd>
+  <dt>Durchgestrichen</dt><dd>Steht im Text, wird im Song aber nicht gesungen. Erscheint nicht auf dem Beamer.</dd>
   <dt>Neu berechnen</dt><dd>Passt alle Zeiten automatisch an deinen korrigierten Text an. Zeiten von Hand gehen dabei verloren, „Rückgängig“ holt sie zurück.</dd>
 </dl><div class="end"><button class="main">Schließen</button></div></form></dialog>
 <script src="/shared.js"></script>
@@ -1851,7 +1882,7 @@ async function openSong(id, keepUndo) {
   $("empty").hidden = true; $("editor").hidden = false; $("saved").textContent = "";
   if (!same) {
     audio.pause(); setTrack(0); start = 0; peaks = [];
-    api("/peaks?id=" + encodeURIComponent(id)).then(p => { if (cur && cur.id === id) peaks = p; }).catch(() => {});
+    api("/peaks?id=" + encodeURIComponent(id)).then(p => { if (cur && cur.id === id) { peaks = p; if (document.activeElement?.closest("#lines") == null && !tap && !drag) render(); } }).catch(() => {});
   }
   render(); listSongs(); lockUI();
 }
@@ -1876,7 +1907,7 @@ function chooseTrack(t) {
 }
 
 // ---------- Ändern und Speichern ----------
-const snap = () => JSON.stringify({title: cur.title, artist: cur.artist, lines: cur.lines});
+const snap = () => JSON.stringify({title: cur.title, artist: cur.artist, lines: cur.lines, skip: cur.skip});
 function change(fn) {
   const before = snap(); fn(); commit(before);
 }
@@ -1897,7 +1928,7 @@ async function flush() {
   if (!saveTimer || !cur) return;
   clearTimeout(saveTimer); saveTimer = null;
   const c = cur;
-  saving = post("/save", {id: c.id, title: c.title, artist: c.artist, lines: c.lines});
+  saving = post("/save", {id: c.id, title: c.title, artist: c.artist, lines: c.lines, skip: c.skip});
   try { await saving; if (!saveTimer) $("saved").textContent = "Gespeichert"; loadSongs().catch(() => {}); }
   catch (e) { $("saved").textContent = "Nicht gespeichert"; saveTimer = saveTimer || setTimeout(() => flush().catch(() => {}), 4000); throw e; }
   finally { saving = null; }
@@ -1912,10 +1943,13 @@ $("undo").onclick = () => step(undo, redo);
 $("redo").onclick = () => step(redo, undo);
 
 // ---------- Zeilen ----------
+const rowOf = i => $("lines").querySelector(`[data-i="${i}"]`);
+let active = [];
 // m: "u" = Zeit unsicher, "k" = von Hand bestätigt
-const unsure = l => l[0].m !== "k" && (l[0].m === "u" || l.some((w, i) => w.e - w.s < 0.03 || (i && w.s - l[i - 1].e > 4)));
+const off = l => l[0].m === "x";      // "x" = kommt im Song nicht vor, wird nicht angezeigt
+const unsure = l => l[0].m !== "k" && !off(l) && (l[0].m === "u" || l.some((w, i) => w.e - w.s < 0.03 || (i && w.s - l[i - 1].e > 4)));
 const text = l => l.map(w => w.w).join(" ");
-const flat = () => cur.lines.flat();
+const flat = () => cur.lines.filter(l => !off(l)).flat();
 function retime(old, words, lo, hi) {
   // unveränderte Wörter behalten ihre Zeit, neue verteilen sich auf die Lücke
   const n = old.length, m = words.length, same = (i, j) => old[i].w.toLowerCase() === words[j].toLowerCase();
@@ -1946,7 +1980,46 @@ function retime(old, words, lo, hi) {
   }
   return out;
 }
-const bounds = i => [i ? cur.lines[i - 1].at(-1).e : 0, cur.lines[i + 1] ? cur.lines[i + 1][0].s : cur.duration];
+const bounds = i => {
+  const a = cur.lines.slice(0, i).findLast(l => !off(l)), b = cur.lines.slice(i + 1).find(l => !off(l));
+  return [a ? a.at(-1).e : 0, b ? b[0].s : cur.duration];
+};
+// Stellen, an denen gesungen wird, aber keine Zeile steht
+function extras() {
+  if (!peaks.length) return [];
+  const n = Math.ceil(cur.duration * 10), loud = new Uint8Array(n), max = 45;
+  for (let i = 0; i < n; i++) { let m = 0; for (let k = i * 10; k < i * 10 + 10; k++) m = Math.max(m, peaks[k] || 0); loud[i] = m > max; }
+  active.forEach(l => {
+    l.forEach((w, k) => {
+      const to = l[k + 1] && l[k + 1].s - w.e < 1 ? l[k + 1].s : w.e + 0.4;
+      for (let i = Math.max(0, Math.floor((w.s - 0.3) * 10)); i < Math.min(n, Math.ceil(to * 10)); i++) loud[i] = 0;
+    });
+  });
+  const spans = []; let from = -1, last = -1;
+  for (let i = 0; i <= n; i++) {
+    if (i < n && loud[i]) { if (from < 0) from = i; last = i; }
+    else if (from >= 0 && (i === n || i - last > 6)) { if (last - from >= 9) spans.push([from / 10, (last + 1) / 10]); from = -1; }
+  }
+  const out = [];
+  for (const [s, e] of spans) {
+    const words = cur.heard.filter(w => (w.s + w.e) / 2 > s - 0.2 && (w.s + w.e) / 2 < e + 0.2);
+    let part = [];
+    const push = () => { if (part.length) out.push({s: part[0].s, e: part.at(-1).e, words: part}); part = []; };
+    for (const w of words) {
+      if (part.length && (w.s - part.at(-1).e > 0.7 || text(part).length + w.w.length > 37)) push();
+      part.push(w);
+    }
+    push();
+    if (!words.length) out.push({s, e, words: null});
+  }
+  return out.filter(x => !cur.skip.some(t => Math.abs(t - x.s) < 0.15));
+}
+function insertExtra(x) {
+  const [lo, hi] = [flat().filter(w => w.s < x.s).at(-1)?.e ?? 0, flat().find(w => w.s >= x.s)?.s ?? cur.duration];
+  const fit = t => r2(Math.max(lo, Math.min(hi, t)));
+  const l = x.words ? x.words.map(w => ({w: w.w, s: fit(w.s), e: fit(w.e)})) : [{w: "Text", s: fit(x.s), e: fit(x.e)}];
+  l[0].m = "k"; cur.lines.push(l); return l;
+}
 function setText(i, v) {
   const words = v.trim().split(/\s+/).filter(Boolean);
   if (text(cur.lines[i]) !== words.join(" ")) cur.lines[i] = retime(structuredClone(cur.lines[i]), words, ...bounds(i));
@@ -1958,7 +2031,7 @@ function addAfter(i) {
   cur.lines.splice(i + 1, 0, [{w: "Neu", s: r2(s), e: r2(e)}]);
 }
 function focusLine(i, pos) {
-  const el = $("lines").children[i]?.querySelector("input");
+  const el = rowOf(i)?.querySelector("input");
   if (el) { el.focus(); pos === "all" ? el.select() : el.setSelectionRange(pos, pos); }
 }
 function render() {
@@ -1967,7 +2040,8 @@ function render() {
   $("title").value = cur.title; $("artist").value = cur.artist;
   $("undo").disabled = !undo.length; $("redo").disabled = !redo.length;
   const ol = $("lines"), top = ol.scrollTop; shown = null;
-  ol.replaceChildren(...cur.lines.map((l, i) => {
+  active = cur.lines.filter(l => !off(l));
+  const more = extras(), rows = cur.lines.map((l, i) => {
     const li = document.createElement("li"), p = document.createElement("button"), t = document.createElement("time"),
       inp = document.createElement("input"), acts = document.createElement("span"), add = document.createElement("button"), rm = document.createElement("button");
     p.textContent = "▶"; p.setAttribute("aria-label", "Zeile abspielen"); t.textContent = fmt(l[0].s);
@@ -2005,8 +2079,30 @@ function render() {
     };
     add.onclick = () => { change(() => addAfter(i)); focusLine(i + 1, "all"); };
     rm.onclick = () => change(() => cur.lines.splice(i, 1));
-    li.append(p, t, inp, side); if (i === sel) li.className = "sel"; return li;
-  }));
+    li.append(p, t, inp, side); li.dataset.i = i; li.classList.toggle("sel", i === sel);
+    if (off(l)) { li.classList.add("off"); t.textContent = "–"; p.disabled = true; inp.title = "Diese Zeile kommt im Song offenbar nicht vor und wird auf dem Beamer nicht angezeigt. Wird sie doch gesungen: Zeile anklicken und einklopfen."; }
+    return li;
+  });
+  const extraRow = x => {
+    const li = document.createElement("li"), p = document.createElement("button"), t = document.createElement("time"), d = document.createElement("p"), o = document.createElement("span"), a = document.createElement("button"), n = document.createElement("button");
+    li.className = "extra"; p.textContent = "▶"; p.setAttribute("aria-label", "Stelle abspielen"); t.textContent = fmt(x.s);
+    p.onclick = () => { audio.currentTime = Math.max(0, x.s - 0.3); audio.play(); };
+    if (x.words) { const b = document.createElement("b"); b.textContent = text(x.words); d.append("Gehört, aber ohne Zeile: ", b); } else d.textContent = `Gesang ohne Text (${(x.e - x.s).toFixed(1).replace(".", ",")} s)`;
+    a.className = "add"; a.textContent = "Einfügen"; n.textContent = "Ignorieren";
+    a.onclick = () => { let l; change(() => { l = insertExtra(x); }); focusLine(cur.lines.indexOf(l), "all"); };
+    n.onclick = () => change(() => { cur.skip = [...cur.skip, r2(x.s)]; });
+    o.append(a, n); li.append(p, t, d, o); return li;
+  };
+  // Lücken zeitlich zwischen die Zeilen einsortieren
+  const all = []; let q = 0;
+  cur.lines.forEach((l, i) => { if (!off(l)) while (q < more.length && more[q].s < l[0].s) all.push(extraRow(more[q++])); all.push(rows[i]); });
+  while (q < more.length) all.push(extraRow(more[q++]));
+  ol.replaceChildren(...all);
+  const nu = cur.lines.filter(unsure).length, no = cur.lines.filter(off).length, nh = more.filter(x => x.words).length;
+  $("todo").hidden = !(nu + no + more.length);
+  $("todotext").textContent = [nu && `${nu} ${nu === 1 ? "Zeile" : "Zeilen"} zu prüfen`, more.length && `${more.length} ${more.length === 1 ? "Stelle" : "Stellen"} ohne Text`, no && `${no} ${no === 1 ? "Zeile" : "Zeilen"} nicht im Song`].filter(Boolean).join(" · ");
+  $("nextcheck").hidden = !nu; $("addheard").hidden = !nh; $("deloff").hidden = !no;
+  $("addheard").onclick = () => change(() => more.filter(x => x.words).forEach(insertExtra));
   if (!cur.lines.length) {
     const li = document.createElement("li"), b = document.createElement("button");
     li.style.display = "block"; b.textContent = "Erste Zeile anlegen"; b.onclick = () => { change(() => addAfter(-1)); focusLine(0, "all"); };
@@ -2015,7 +2111,7 @@ function render() {
   ol.scrollTop = top; lockUI();
 }
 function select(i) {
-  sel = i; [...$("lines").children].forEach((li, n) => li.classList.toggle("sel", n === i));
+  sel = i; [...$("lines").children].forEach(li => li.classList.toggle("sel", li.dataset.i === String(i)));
 }
 function nudge(d) {
   if (!cur.lines[sel]) return;
@@ -2023,6 +2119,11 @@ function nudge(d) {
   d = d < 0 ? Math.max(d, Math.min(0, lo - line[0].s)) : Math.min(d, Math.max(0, hi - line.at(-1).e));
   change(() => { line.forEach(w => { w.s = r2(w.s + d); w.e = r2(w.e + d); }); if (line[0].m) line[0].m = "k"; });
 }
+$("deloff").onclick = () => change(() => { cur.lines = cur.lines.filter(l => !off(l)); });
+$("nextcheck").onclick = () => {
+  const order = [...cur.lines.keys()].filter(i => unsure(cur.lines[i])), i = order.find(i => i > sel) ?? order[0];
+  select(i); rowOf(i).scrollIntoView({block: "center"}); audio.currentTime = Math.max(0, cur.lines[i][0].s - 0.5); audio.play();
+};
 $("earlier").onclick = () => nudge(-0.05); $("later").onclick = () => nudge(0.05);
 
 // ---------- Zeitleiste ----------
@@ -2047,7 +2148,7 @@ function draw() {
   for (let t = Math.ceil(start / st) * st; t < start + span(); t += st) { cx.fillRect(X(t), 84, 1, 6); cx.fillText(fmt(t), X(t) + 4, 82); }
   cx.font = "14px Avenir Next,Helvetica Neue,Arial"; cx.textBaseline = "middle";
   const now = pending ? pending.t : audio.currentTime;
-  cur.lines.forEach((l, li) => l.forEach((w, wi) => {
+  cur.lines.forEach((l, li) => (off(l) && !(tap && tap.l === li)) || l.forEach((w, wi) => {
     const a = X(w.s), b = X(w.e); if (b < 0 || a > W) return;
     const nextTap = tap && tap.l === li && tap.w === wi, on = now >= w.s && now < w.e;
     cx.fillStyle = nextTap || (on && !tap) ? "#ffc93c" : li === sel ? "#44546a" : "#29313b";
@@ -2062,7 +2163,7 @@ function draw() {
 function hit(x, y) {
   if (y < BOX - 4) return null;
   let best = null;
-  cur.lines.forEach((l, li) => l.forEach((w, wi) => {
+  cur.lines.forEach((l, li) => off(l) || l.forEach((w, wi) => {
     const a = X(w.s), b = X(w.e), edge = Math.min(7, (b - a) / 3);
     if (x < a - 3 || x > b + 3) return;
     const c = {li, wi, w, mode: x < a + edge ? "s" : x > b - edge ? "e" : "move"};
@@ -2075,7 +2176,7 @@ cv.onpointerdown = e => {
   document.activeElement?.blur?.();
   const h = hit(e.offsetX, e.offsetY); cv.setPointerCapture(e.pointerId);
   if (!h) { drag = {seek: true}; audio.currentTime = Math.max(0, Math.min(cur.duration, T(e.offsetX))); return; }
-  select(h.li); $("lines").children[h.li]?.scrollIntoView({block: "nearest"});
+  select(h.li); rowOf(h.li)?.scrollIntoView({block: "nearest"});
   const all = flat(), k = all.indexOf(h.w);
   drag = {...h, before: snap(), x: e.offsetX, s: h.w.s, e: h.w.e, prev: all[k - 1], next: all[k + 1], pe: all[k - 1]?.e, ns: all[k + 1]?.s};
 };
@@ -2111,13 +2212,14 @@ $("tap").onclick = () => {
   audio.currentTime = Math.max(0, cur.lines[sel][0].s - 2); audio.play(); lockUI();
 };
 function doTap() {
-  const l = cur.lines[tap.l], w = l[tap.w], t = r2(audio.currentTime), prev = l[tap.w - 1] || (tap.n ? cur.lines[tap.l - 1]?.at(-1) : null);
+  const l = cur.lines[tap.l], w = l[tap.w], t = r2(audio.currentTime), prev = l[tap.w - 1] || (tap.n ? tap.last : null);
   if (prev && t <= prev.s) return;
   const d = t - w.s;
   l.slice(tap.w).forEach(x => { x.s = r2(x.s + d); x.e = r2(x.e + d); });
   if (prev) prev.e = l[tap.w - 1] ? t : Math.min(prev.e, t);
-  tap.n++; select(tap.l); $("lines").children[tap.l]?.scrollIntoView({block: "nearest"});
-  if (++tap.w >= l.length) { l[0].m = "k"; tap.l++; tap.w = 0; if (!cur.lines[tap.l]) endTap(); }
+  tap.n++; tap.last = w; select(tap.l); rowOf(tap.l)?.scrollIntoView({block: "nearest"});
+  if (tap.w === l.length - 1 && w.e - w.s < 0.1) w.e = r2(w.s + 0.3);
+  if (++tap.w >= l.length) { l[0].m = "k"; do tap.l++; while (cur.lines[tap.l] && off(cur.lines[tap.l])); tap.w = 0; if (!cur.lines[tap.l]) endTap(); }
 }
 function endTap() {
   const b = tap.before, n = tap.n; tap = null; audio.pause(); $("tapinfo").hidden = true; $("tap").textContent = "Zeiten einklopfen";
@@ -2143,11 +2245,11 @@ function frame() {
   if (!audio.paused && !drag) { if (t < start || t > start + span() * 0.75) start = clampStart(t - span() * 0.25); }
   draw();
   const s = `${fmt(t)} / ${fmt(cur.duration)}`; if (s !== prevTime) $("time").textContent = prevTime = s;
-  const v = view(cur.lines, t), a = v.now >= 0 ? cur.lines[v.now] : null;
+  const v = view(active, t), a = v.now >= 0 ? active[v.now] : null;
   if (a !== shown) {
     els = buildLine($("preview"), a, true); shown = a;
-    [...$("lines").children].forEach((li, n) => li.classList.toggle("play", n === v.now));
-    if (a && !audio.paused && !tap && document.activeElement?.tagName !== "INPUT") $("lines").children[v.now]?.scrollIntoView({block: "nearest"});
+    const at = cur.lines.indexOf(a); [...$("lines").children].forEach(li => li.classList.toggle("play", li.dataset.i === String(at)));
+    if (a && !audio.paused && !tap && document.activeElement?.tagName !== "INPUT") rowOf(cur.lines.indexOf(a))?.scrollIntoView({block: "nearest"});
   }
   if (a) fillLine(els, a, t);
 }
@@ -2641,9 +2743,11 @@ $("tstop").onclick = () => {
 async function loadSongs() {
   try {
     const d = await (await fetch("/songs", {cache: "no-store"})).json();
-    if (JSON.stringify(d.songs) !== JSON.stringify(songs)) {
+    const seen = JSON.stringify(d.songs);
+    if (seen !== loadSongs.seen) {
+      loadSongs.seen = seen;
       const old = $("song").value;
-      songs = d.songs;
+      songs = d.songs.map(s => ({...s, lines: s.lines.filter(l => l[0].m !== "x")}));
       $("song").textContent = "";
       songs.forEach(s => $("song").append(new Option((s.artist ? s.artist + " – " : "") + s.title, s.id)));
       if (songs.some(s => s.id === old)) $("song").value = old;

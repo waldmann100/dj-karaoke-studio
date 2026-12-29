@@ -59,6 +59,9 @@ Verschieb oder benenne den Ordner nicht um. Zum Entfernen löschst du ihn, siche
 | Zeiten einklopfen | bei jedem Wort die Leertaste drücken, Esc beendet |
 | Tonspur umschalten | **Original**, **Gesang** oder **Instrumental** anklicken, oder Taste O, G, I |
 | Tonspuren im Finder zeigen | **Ordner öffnen** |
+| Gestrichelte Zeile | Gesang ohne Text: **Einfügen** legt dort eine Zeile an |
+| Durchgestrichene Zeile | steht im Text, wird aber nicht gesungen, erscheint nicht auf dem Beamer |
+| Zeit prüfen | Zeile war nicht sicher zu finden: anhören, bei Bedarf einklopfen |
 | Mit Original vergleichen | Originaltext einfügen und Abweichungen einzeln übernehmen |
 
 Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tempozahl am Anfang („120 …“) stört nicht.

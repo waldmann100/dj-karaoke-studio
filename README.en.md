@@ -62,6 +62,9 @@ Do not move or rename the folder. To uninstall, delete it, but back up `Songs` f
 | Recalculate timing (**Zeiten neu berechnen**) | realigns all words to your corrected text |
 | Switch the audio track | click **Original**, **Gesang** (vocals) or **Instrumental**, or press O, G, I |
 | Show the audio files in Finder (**Ordner öffnen**) | opens the song's folder |
+| Dashed row | singing without lyrics: **Einfügen** (insert) adds a line there |
+| Line struck through | in the lyrics but not sung, so not shown on the projector |
+| **Zeit prüfen** (check timing) | the line could not be located reliably: listen, and tap the timing if needed |
 | Compare with the original (**Mit Original vergleichen**) | paste the original lyrics and accept differences one by one with **Übernehmen** |
 
 The title in DJ Karaoke Studio must match the title in rekordbox. A tempo number at the start ("120 …") is ignored.
