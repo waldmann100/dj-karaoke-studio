@@ -6,14 +6,31 @@
 
 Karaoke for DJs: DJ Karaoke Studio transcribes your songs with a timestamp for every word and shows the lyrics on a projector, in sync with the track playing on your Pioneer player. The lyrics follow pitch changes, pauses and jumps.
 
-- Separates vocals from music and saves an instrumental track
+<a href="https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Mac.pkg"><img src="bilder/mac-en.svg" height="64" alt="Download for Mac"></a> <a href="https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Windows.exe"><img src="bilder/windows-en.svg" height="64" alt="Download for Windows"></a>
+
+[Installation notes](#install) · [All versions](https://github.com/waldmann100/dj-karaoke-studio/releases)
+
+![Projector display: the word being sung is highlighted](bilder/anzeige.png)
+
+![Editor with timeline, audio tracks and hints for missing lyrics](bilder/editor.png)
+
+- Separates vocals from music, optionally also lead voice from choir, and saves every track as a file
 - Transcribes the lyrics, or aligns lyrics you already have to the vocals
 - Editor for words and timing, with a timeline and tap-to-time
-- Comparison with the original lyrics, including for remixes
+- Comparison with the original lyrics, including for remixes: shows missing lines and lines that are not sung
+- Two modes, "Schnell" (fast) and "Genau" (accurate), the latter with sound-level word starts
 - Projector display with word-by-word highlighting and your own background image
-- Runs entirely on your computer, and offline once set up
+- For Mac and Windows, runs entirely on your computer, and offline once set up
 
 The app's interface is in German. This guide gives the German labels with their meaning.
+
+## New in version 3.0
+
+- Installers and uninstallers for Mac and Windows
+- Accurate mode "Genau": larger speech model, cleaner separation, sound-level timing
+- Lead voice and choir as separate audio tracks
+- Hints for singing without lyrics; lines that are not sung no longer appear on the projector
+- Remaining time for long calculations
 
 ## Requirements
 
@@ -25,7 +42,7 @@ Beat Link Trigger is a separate, free program by Deep Symmetry. It reads the tit
 
 ## Install
 
-**[Download the latest version](https://github.com/waldmann100/dj-karaoke-studio/releases/latest)**: the file ending in `Mac.pkg` or `Windows.exe`.
+Download the file for **[Mac](https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Mac.pkg)** or **[Windows](https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Windows.exe)** and open it.
 
 The installers are not signed with a paid certificate, so you will see a warning the first time:
 

@@ -84,8 +84,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with: {merge-multiple: true, path: fertig}
       - run: |
-          find fertig -name '*.pkg' -o -name '*.exe' > liste
+          # feste Namen, damit die Download-Knöpfe immer auf die neueste Version zeigen
+          mkdir liste; mv "$(find fertig -name '*.pkg')" liste/DJ-Karaoke-Studio-Mac.pkg; mv "$(find fertig -name '*.exe')" liste/DJ-Karaoke-Studio-Windows.exe
           # Veröffentlichung von Hand angelegt: Dateien anhängen, sonst neu anlegen
           gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "DJ Karaoke Studio ${GITHUB_REF_NAME#v}" --generate-notes
-          xargs -d '\n' gh release upload "$GITHUB_REF_NAME" --clobber < liste
+          gh release upload "$GITHUB_REF_NAME" liste/* --clobber
         env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}

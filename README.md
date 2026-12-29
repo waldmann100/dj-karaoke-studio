@@ -6,12 +6,29 @@
 
 Karaoke für DJs: DJ Karaoke Studio erkennt den Text deiner Songs mit einer Zeit für jedes Wort und zeigt ihn auf dem Beamer an, passend zu dem Track, der gerade auf dem Pioneer-Player läuft. Pitch, Pause und Sprünge macht der Text mit.
 
-- Trennt Gesang und Musik und legt eine Instrumentalspur an
+<a href="https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Mac.pkg"><img src="bilder/mac-de.svg" height="64" alt="Download für Mac"></a> <a href="https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Windows.exe"><img src="bilder/windows-de.svg" height="64" alt="Download für Windows"></a>
+
+[Installationshinweise](#installieren) · [Alle Versionen](https://github.com/waldmann100/dj-karaoke-studio/releases)
+
+![Beamer-Anzeige: das gesungene Wort wird eingefärbt](bilder/anzeige.png)
+
+![Editor mit Zeitleiste, Tonspuren und Hinweisen auf fehlenden Text](bilder/editor.png)
+
+- Trennt Gesang und Musik, auf Wunsch auch Hauptstimme und Chor, und legt alle Tonspuren als Dateien ab
 - Erkennt den Text oder passt einen vorhandenen Text an den Gesang an
 - Editor für Wörter und Zeiten mit Zeitleiste und „Einklopfen“
-- Vergleich mit dem Originaltext, auch bei Remixen
+- Vergleich mit dem Originaltext, auch bei Remixen: zeigt fehlende und nicht gesungene Zeilen
+- Modi „Schnell“ und „Genau“, letzterer mit lautgenauen Wortanfängen
 - Beamer-Anzeige mit Wort-für-Wort-Einfärbung und eigenem Hintergrundbild
-- Läuft komplett auf deinem Rechner, nach der Einrichtung auch offline
+- Für Mac und Windows, läuft komplett auf deinem Rechner, nach der Einrichtung auch offline
+
+## Neu in Version 3.0
+
+- Installationsprogramme und Deinstaller für Mac und Windows
+- Modus „Genau“: größeres Sprachmodell, sauberere Trennung, lautgenaue Zeiten
+- Hauptstimme und Chor als eigene Tonspuren
+- Hinweise auf Gesang ohne Text; nicht gesungene Zeilen erscheinen nicht auf dem Beamer
+- Restzeit bei langen Berechnungen
 
 ## Voraussetzungen
 
@@ -23,7 +40,7 @@ Beat Link Trigger ist ein eigenständiges, kostenloses Programm von Deep Symmetr
 
 ## Installieren
 
-**[Neueste Version herunterladen](https://github.com/waldmann100/dj-karaoke-studio/releases/latest)**: die Datei mit `Mac.pkg` oder `Windows.exe` am Ende.
+Lade die Datei für **[Mac](https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Mac.pkg)** oder **[Windows](https://github.com/waldmann100/dj-karaoke-studio/releases/latest/download/DJ-Karaoke-Studio-Windows.exe)** herunter und öffne sie.
 
 Die Programme sind nicht kostenpflichtig signiert, deshalb erscheint beim ersten Öffnen eine Warnung:
 
