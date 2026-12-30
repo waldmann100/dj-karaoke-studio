@@ -14,21 +14,26 @@ Karaoke für DJs: DJ Karaoke Studio erkennt den Text deiner Songs mit einer Zeit
 
 ![Editor mit Zeitleiste, Tonspuren und Hinweisen auf fehlenden Text](bilder/editor.png)
 
+![Beamer-Steuerung im Hauptfenster](bilder/beamer.png)
+
 - Trennt Gesang und Musik, auf Wunsch auch Hauptstimme und Chor, und legt alle Tonspuren als Dateien ab
 - Erkennt den Text oder passt einen vorhandenen Text an den Gesang an
 - Editor für Wörter und Zeiten mit Zeitleiste und „Einklopfen“
 - Vergleich mit dem Originaltext, auch bei Remixen: zeigt fehlende und nicht gesungene Zeilen
 - Modi „Schnell“ und „Genau“, letzterer mit lautgenauen Wortanfängen
-- Beamer-Anzeige mit Wort-für-Wort-Einfärbung und eigenem Hintergrundbild
+- Beamer-Anzeige mit Wort-für-Wort-Einfärbung, eigenen Farben und Hintergrundbild
+- Karaoke auch ohne DJ-Player: Der Computer spielt das Instrumental ab
 - Für Mac und Windows, läuft komplett auf deinem Rechner, nach der Einrichtung auch offline
 
-## Neu in Version 3.0
+## Neu in Version 3.1
 
-- Installationsprogramme und Deinstaller für Mac und Windows
-- Modus „Genau“: größeres Sprachmodell, sauberere Trennung, lautgenaue Zeiten
-- Hauptstimme und Chor als eigene Tonspuren
-- Hinweise auf Gesang ohne Text; nicht gesungene Zeilen erscheinen nicht auf dem Beamer
-- Restzeit bei langen Berechnungen
+- Eigener Bereich **Beamer** im Hauptfenster: Vorschau, Quelle, Tonspur, Farben, Hintergrund. Das Beamer-Fenster zeigt nur noch Text und Bild
+- Karaoke direkt vom Computer mit dem Instrumental, auch ohne XDJ
+- Gehaltene Töne bleiben so lange eingefärbt, wie sie gesungen werden
+- Findet mehr Stellen ohne Text und Zeilen, die nur der Chor singt
+- Das exportierte Instrumental wird am XDJ dem richtigen Text zugeordnet
+
+**Version 3.0:** Installationsprogramme für Mac und Windows, Modus „Genau“, Hauptstimme und Chor als eigene Tonspuren.
 
 ## Voraussetzungen
 
@@ -84,6 +89,7 @@ Du wirst gefragt, ob deine Songs erhalten bleiben sollen.
 | Zeile teilen | Enter |
 | Zeilen verbinden | Rücktaste am Zeilenanfang |
 | Zeit ändern | Wort in der Zeitleiste ziehen, am Rand ziehen ändert die Länge |
+| Lange Töne anpassen | verlängert Wörter, deren Ton gehalten wird |
 | Zeiten einklopfen | bei jedem Wort die Leertaste drücken, Esc beendet |
 | Tonspur umschalten | **Original**, **Gesang** oder **Instrumental** anklicken, oder Taste O, G, I (H und C für Hauptstimme und Chor) |
 | Tonspuren im Finder oder Explorer zeigen | **Ordner öffnen** |
@@ -104,7 +110,11 @@ Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tem
 2. Verbinde Player und Rechner per LAN-Kabel, bei mehreren Playern über einen Switch.
 3. **Beende rekordbox**, sonst stören sich die Programme.
 4. Starte Beat Link Trigger und wähle **Network → OBS Overlay Web Server**. Lass den Port auf 17081 und setz das Häkchen bei **Run**.
-5. Klick in DJ Karaoke Studio auf **Anzeige für Beamer öffnen**, zieh das Fenster auf den Beamer und drück **F**.
+5. Klick in DJ Karaoke Studio auf **Beamer** und dann auf **Beamer-Fenster öffnen**. Zieh das Fenster auf den Beamer und klick auf **Vollbild an/aus**.
+
+Für Karaoke lädst du am Player das Instrumental: **Ordner öffnen** zeigt die Datei `… (Instrumental).wav`, die du in rekordbox importierst. Ohne Player wählst du unter **Beamer** die Quelle **Dieser Computer**.
+
+Im Beamer-Fenster selbst gehen auch diese Tasten:
 
 | Taste | Funktion |
 |---|---|
@@ -112,7 +122,6 @@ Der Titel in DJ Karaoke Studio muss dem Titel in rekordbox entsprechen. Eine Tem
 | → / ← | Text früher / später (0,05 s) |
 | 1–4 | festen Player anzeigen |
 | A | Player automatisch wählen |
-| I | Statusfeld ein/aus |
 
 ## Aktualisieren
 

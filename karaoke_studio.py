@@ -286,6 +286,94 @@ def judge(words, heard):
     return "" if r >= 0.65 else "u" if r >= 0.4 else "x"
 
 
+def levels(audio, rate=16000):
+    """Lautstärke des Gesangs, 100 Werte pro Sekunde zwischen 0 und 1."""
+    import numpy as np
+    step = rate // 100
+    x = np.abs(audio[:len(audio) // step * step]).reshape(-1, step).max(1)
+    return x / max(1e-6, float(x.max(initial=0)))
+
+
+def voiced(level, lo, hi, least=0.4):
+    """Abschnitte mit hörbarem Gesang zwischen lo und hi: [(anfang, ende)]."""
+    out = []
+    for t in range(max(0, int(lo * 100)), min(len(level), int(hi * 100))):
+        if level[t] > 0.18:
+            if out and t - out[-1][1] <= 25:
+                out[-1][1] = t + 1
+            else:
+                out.append([t, t + 1])
+    return [(a / 100, b / 100) for a, b in out if b - a >= least * 100]
+
+
+def rescue(lines, heard, level):
+    """Setzt einzelne nicht gefundene Zeilen auf Gesang, zu dem noch kein Text da ist."""
+    from difflib import SequenceMatcher
+    n = 0
+    while n < len(lines):
+        z = n
+        while z < len(lines) and lines[z][0].get("m") == "x":
+            z += 1
+        if not 0 < z - n <= 2:                          # lange Folgen sind eher wirklich nicht gesungen
+            n = max(z, n + 1)
+            continue
+        lo = lines[n - 1][-1]["e"] + 0.15 if n else 0.0
+        hi = lines[z][0]["s"] - 0.05 if z < len(lines) else len(level) / 100
+        spans = voiced(level, lo, hi)
+        for line in lines[n:z]:
+            size = sum(len(w["w"]) + 1 for w in line)
+            for k, (a, b) in enumerate(spans):
+                there = "".join(c for h in heard if a - 0.1 <= (h["s"] + h["e"]) / 2 <= b + 0.1
+                                for c in h["w"].lower() if c.isalnum())
+                want = "".join(c for w in line for c in w["w"].lower() if c.isalnum())
+                if not 0.1 <= (b - a) / len(line) <= 1.2 or (
+                        there and SequenceMatcher(None, there, want, autojunk=False).ratio() < 0.35):
+                    continue
+                t = a
+                for w in line:
+                    d = (b - a) * (len(w["w"]) + 1) / size
+                    w["s"], w["e"] = round(t, 2), round(t + d, 2)
+                    t += d
+                line[0]["m"] = "u"
+                spans = spans[k + 1:]
+                break
+        n = z
+
+
+def hold(lines, level, heard=()):
+    """Verlängert Wörter vor einer Pause, solange der Ton gehalten wird. Kürzt nie."""
+    import numpy as np
+    smooth = np.convolve(level, np.ones(12) / 12, "same") if len(level) > 12 else level
+    words = [w for l in lines if l[0].get("m") != "x" for w in l]
+    changed = 0
+    for n, w in enumerate(words):
+        after = words[n + 1]["s"] if n + 1 < len(words) else len(level) / 100
+        # fremder Gesang dazwischen gehört nicht mehr zu diesem Wort
+        after = min([after, *(h["s"] for h in heard if w["e"] + 0.1 < h["s"] < after - 0.1)])
+        if after - w["e"] < 0.06:
+            continue
+        a, b = int(w["s"] * 100), int(w["e"] * 100)
+        top = float(smooth[a:b + 10].max(initial=0))
+        if top < 0.08:
+            continue
+        low, where, end = top, b, b
+        for t in range(b, min(len(smooth), int(after * 100), b + 1000)):
+            v = float(smooth[t])
+            if v < 0.25 * top:
+                break
+            if v < low:
+                low, where = v, t
+            if low < 0.6 * top and v > 1.7 * low:       # neuer Einsatz: vorher aufhören
+                end = where
+                break
+            end = t + 1
+        new = round(min(after, end / 100), 2)
+        if new > w["e"] + 0.05:
+            w["e"] = new
+            changed += 1
+    return changed
+
+
 def fit_text(model, audio, text, heard, language):
     """Setzt den vorgegebenen Text auf die Stellen, an denen er wirklich zu hören ist."""
     rows = [l.split() for l in text.splitlines() if l.split()]
@@ -329,6 +417,7 @@ def fit_text(model, audio, text, heard, language):
                 words[0]["m"] = mark
             out[n + k] = words
         n = z
+    rescue(out, heard, levels(audio))
     last = 0.0
     for w in (w for l in out if l[0].get("m") != "x" for w in l):
         w["s"] = max(w["s"], last)
@@ -501,7 +590,8 @@ def sharpen(lines, audio, language):
         print(f"  Lautgenaue Zeiten nicht möglich ({type(e).__name__}: {e})")
 
 
-def recognise(vocal_wav, text, language, model_name, fine=False):
+def recognise(vocal_wav, text, language, model_name, fine=False, full_wav=None):
+    """Text und Zeiten. full_wav: ganzer Gesang, wenn vocal_wav nur die Hauptstimme ist."""
     import stable_whisper
     import soundfile as sf
     import whisper
@@ -521,29 +611,36 @@ def recognise(vocal_wav, text, language, model_name, fine=False):
 
     # Erst frei zuhören: so landen „ma ma ma“ und andere Einwürfe, die nicht
     # im Text stehen, nicht fälschlich auf der nächsten Textzeile.
-    result = model.transcribe(audio, language=language, fp16=False, condition_on_previous_text=False)
-    segments = result.segments if result is not None else []
-    heard = [w for seg in segments for w in words_of(seg)]
+    def listen(x):
+        result = model.transcribe(x, language=language, fp16=False, condition_on_previous_text=False)
+        return result, [w for seg in (result.segments if result is not None else []) for w in words_of(seg)]
+
+    result, heard = listen(audio)
+    whole = audio
+    if full_wav:
+        # Zeilen, die nur der Chor singt, fehlen in der Hauptstimme: dort im ganzen Gesang nachhören
+        whole, _ = sf.read(full_wav, dtype="float32")
+        busy = [(h["s"] - 0.15, h["e"] + 0.15) for h in heard]
+        more = [w for w in listen(whole)[1] if not any(a < (w["s"] + w["e"]) / 2 < b for a, b in busy)]
+        heard = sorted(heard + more, key=lambda w: w["s"])
+    lines = None
     if text:
-        lines = fit_text(model, audio, text, heard, language)
-        if lines:
-            if fine:
-                sharpen(lines, audio, language)
-            return lines, language, heard
-        # kaum etwas wiedererkannt: ganzen Text auf den ganzen Song legen
-        result = model.align(audio, text, language=language, original_split=True)
-        segments = result.segments if result is not None else []
-    elif segments:
+        lines = fit_text(model, whole, text, heard, language)
+        if not lines:
+            # kaum etwas wiedererkannt: ganzen Text auf den ganzen Song legen
+            result = model.align(audio, text, language=language, original_split=True)
+    elif result is not None and result.segments:
         result.split_by_length(max_chars=38)
-        segments = result.segments
-    lines = [w for w in map(words_of, segments) if w]
     if not lines:
-        sys.exit("Es wurde kein Gesang erkannt.")
-    if text:
-        for l in lines:
-            l[0]["m"] = "u"
+        lines = [w for w in map(words_of, result.segments if result is not None else []) if w]
+        if not lines:
+            sys.exit("Es wurde kein Gesang erkannt.")
+        if text:
+            for l in lines:
+                l[0]["m"] = "u"
     if fine:
-        sharpen(lines, audio, language)
+        sharpen(lines, whole, language)
+    hold(lines, levels(audio), heard)
     return lines, language, heard
 
 
@@ -653,13 +750,18 @@ def work(a):
         step("Passe Zeiten an" if text else "Erkenne Text")
         mono = Path(tmp) / "vocals16k.wav"
         decode(source, mono, 16000, 1)
-        lines, language, heard = recognise(mono, text, language, a.modell or ("large-v3" if a.genau else "turbo"), a.genau)
+        full = None
+        if a.chor:
+            full = Path(tmp) / "ganz16k.wav"
+            decode(part("Gesang"), full, 16000, 1)
+        lines, language, heard = recognise(mono, text, language, a.modell or ("large-v3" if a.genau else "turbo"),
+                                           a.genau, full)
     write_outputs(base, title, artist, language, duration, lines, heard=heard, skip=[], stem=stem,
                   mode={"genau": a.genau, "chor": a.chor})
     print("SONG " + base.name, flush=True)
 
 
-VERSION = "3.0"
+VERSION = "3.1"
 REPO = "waldmann100/dj-karaoke-studio"      # GitHub-Ablage für Updates
 LOG = collections.deque(maxlen=200)
 
@@ -917,10 +1019,10 @@ class Library:
             swap(tmp, out)
             return out
 
-    def peaks(self, sid):
+    def peaks(self, sid, kind="Gesang"):
         """100 Pegelwerte pro Sekunde (0-255) aus der Gesangsspur."""
         import numpy as np
-        with wave.open(str(self.path(sid, " (Gesang).wav"))) as w:
+        with wave.open(str(self.path(sid, f" ({kind}).wav"))) as w:
             rate, ch = w.getframerate(), w.getnchannels()
             x = np.abs(np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.int32))
         step = rate // 100 * ch
@@ -934,11 +1036,64 @@ class Library:
                 return p
         return None
 
-    def offset(self):
+    def hold(self, sid, lines):
+        """Verlängert gehaltene Töne in den übergebenen Zeilen."""
+        import numpy as np
+        kind = "Hauptstimme" if self.path(sid, " (Hauptstimme).wav").is_file() else "Gesang"
+        return hold(lines, np.array(self.peaks(sid, kind)) / 255)
+
+    def look(self):
+        """Aussehen der Beamer-Anzeige."""
+        look = {"offset": 0.0, "sung": "#ffc93c", "text": "#ffffff"}
         try:
-            return float(json.loads(self.settings.read_text()))
+            old = json.loads(self.settings.read_text())
+            look.update(old if isinstance(old, dict) else {"offset": float(old)})
         except (OSError, ValueError, TypeError):
-            return 0.0
+            pass
+        return look
+
+    def set_look(self, new):
+        with self.lock:
+            look = self.look()
+            if "offset" in new:
+                look["offset"] = round(max(-5.0, min(5.0, float(new["offset"]))), 2)
+            for k in ("sung", "text"):
+                if k in new:
+                    if not re.fullmatch(r"#[0-9a-fA-F]{6}", new[k]):
+                        raise ValueError("Ungültige Farbe.")
+                    look[k] = new[k].lower()
+            tmp = self.settings.with_suffix(".neu")
+            tmp.write_text(json.dumps(look))
+            swap(tmp, self.settings)
+
+    def clear_background(self):
+        while old := self.background():
+            patient(old.unlink)
+
+
+class Stage:
+    """Was der Beamer zeigen soll: den Track vom XDJ oder einen Song aus dem Programm."""
+
+    def __init__(self):
+        self.source, self.deck, self.app, self.at = "xdj", 0, None, 0.0
+
+    def update(self, d):
+        if d.get("source") in ("xdj", "app"):
+            self.source = d["source"]
+        if "deck" in d:
+            self.deck = max(0, min(4, int(d["deck"])))
+        if "app" in d:
+            x = d["app"]
+            self.app = x and {"song": str(x["song"]), "pos": float(x["pos"]), "rate": float(x["rate"])}
+            self.at = time.monotonic()
+
+    def playing(self):
+        if not self.app:
+            return None
+        age = time.monotonic() - self.at
+        if age > 10:      # Hauptfenster meldet sich nicht mehr
+            return {**self.app, "rate": 0.0}
+        return {**self.app, "pos": self.app["pos"] + age * self.app["rate"]}
 
 
 def quality(d):
@@ -948,6 +1103,7 @@ def quality(d):
 # ---------- Webserver ----------
 def make_handler(lib, jobs, uploads, blt_url, port, ui):
     started = time.monotonic()
+    stage = Stage()
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -1045,18 +1201,22 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                                    "free": round(shutil.disk_usage(lib.folder).free / 1e9),
                                    "updates": bool(REPO) and installed_app() is not None,
                                    "log": "\n".join(LOG)})
-            if url.path == "/state":
-                try:
-                    with urllib.request.urlopen(blt_url, timeout=2) as r:
-                        return self.reply(r.read())
-                except OSError:
-                    return self.reply({}, code=502)
-            if url.path == "/songs":
+            if url.path == "/stage":
+                xdj = None
+                if stage.source == "xdj" or q.get("alles"):
+                    try:
+                        with urllib.request.urlopen(blt_url, timeout=2) as r:
+                            xdj = json.load(r)
+                    except (OSError, ValueError):
+                        pass
                 bg = lib.background()
-                return self.reply({"songs": [{**s, "tracks": [k for k, t in TRACKS.items()
-                                                           if k == "original" or lib.path(s["id"], f" ({t}).wav").is_file()]}
-                                              for s in lib.songs()], "offset": lib.offset(),
+                return self.reply({"source": stage.source, "deck": stage.deck, "app": stage.playing(), "xdj": xdj,
+                                   "look": lib.look(), "open": ui.display is not None,
                                    "background": bg.stat().st_mtime_ns // 1000000 if bg else 0})
+            if url.path == "/songs":
+                return self.reply({"songs": [{**s, "tracks": [k for k, t in TRACKS.items()
+                                                              if k == "original" or lib.path(s["id"], f" ({t}).wav").is_file()]}
+                                             for s in lib.songs()]})
             if url.path == "/jobs":
                 return self.reply(jobs.public())
             if url.path == "/reference" and lib.get(q.get("id")):
@@ -1088,8 +1248,7 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
                     left -= len(chunk)
 
         def set_background(self, tmp, ext):
-            while old := lib.background():
-                old.unlink()
+            lib.clear_background()
             tmp.replace(lib.folder / f"hintergrund{ext}")
 
         def put(self, url):
@@ -1118,8 +1277,16 @@ def make_handler(lib, jobs, uploads, blt_url, port, ui):
             if size > 20 << 20:
                 return self.fail("Zu groß.")
             d = json.loads(self.rfile.read(size) or b"null")
-            if url.path == "/offset":
-                lib.settings.write_text(json.dumps(max(-5.0, min(5.0, float(d)))))
+            if url.path == "/stage":
+                stage.update(d)
+                if "look" in d:
+                    lib.set_look(d["look"])
+            elif url.path == "/background-clear":
+                lib.clear_background()
+            elif url.path == "/hold":
+                if not lib.get(d["id"]):
+                    return self.fail("Diesen Song gibt es nicht mehr.")
+                return self.reply({"changed": lib.hold(d["id"], d["lines"]), "lines": d["lines"]})
             elif url.path == "/save":
                 if jobs.busy(d["id"]):
                     return self.fail("Der Song wird gerade neu berechnet.", 409)
@@ -1558,7 +1725,7 @@ class Ui:
             return
         screens = self.webview.screens
         self.display = self.webview.create_window(
-            "Karaoke-Anzeige", self.url + "anzeige", width=1100, height=640, background_color="#0b0d10",
+            "Karaoke-Anzeige", self.url + "anzeige", width=1100, height=640, background_color="#000000",
             screen=screens[1] if len(screens) > 1 else None)
         self.display.events.closed += self.display_closed
         self.stay_awake(True)
@@ -1999,6 +2166,8 @@ ICON = (
 SHARED = r"""const NATIVE = false;
 const key = s => (s || "").normalize("NFKC").toLowerCase()
   .replace(/\.(mp3|wav|aiff?|flac|m4a)$/, "").replace(/^\s*\d{2,3}[\s._-]+/, "")
+  // das exportierte Instrumental gehört zum selben Text
+  .replace(/\s*\(?\s*instrumental\s*\)?\s*$/, "")
   .replace(/[^\p{L}\p{N}]/gu, "");
 function findSong(songs, track) {
   const t = key(track.title), at = key((track.artist || "") + " " + track.title);
@@ -2047,15 +2216,25 @@ function fillLine(els, line, t) {
     if (els[n].style.clipPath !== c) els[n].style.clipPath = c;
   });
 }
+function pickPlayer(state, deck) {
+  const all = Object.values(state.players || {});
+  if (deck) return all.find(p => p.number === deck);
+  const loaded = all.filter(p => p.track);
+  return loaded.find(p => p["is-playing"] && p["is-tempo-master"]) ||
+         loaded.find(p => p["is-playing"]) ||
+         loaded.find(p => p["is-tempo-master"]) || loaded[0];
+}
+const playerRate = p => p["is-playing"] ? (p["pitch-multiplier"] || 1) * (p["is-playing-backwards"] ? -1 : 1) : 0;
 """
 
 STUDIO = r"""<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>DJ Karaoke Studio</title>
 <style>
 *{box-sizing:border-box;margin:0}
+html{color-scheme:dark}
 :root{--bg:#0f1216;--side:#161a20;--box:#1e242c;--line:#343d48;--text:#f2f4f7;--soft:#aab3bf;--hot:#ffc93c;--bad:#ff8d7a;--ok:#7ddc9a}
 html,body{height:100%}
-body{background:var(--bg);color:var(--text);font:15px/1.45 "Avenir Next","Helvetica Neue",Arial,sans-serif;display:grid;grid-template-columns:290px minmax(0,1fr);overflow:hidden}
+body{background:var(--bg);color:var(--text);font:15px/1.45 "Avenir Next","Segoe UI","Helvetica Neue",Arial,sans-serif;display:grid;grid-template-columns:290px minmax(0,1fr);overflow:hidden}
 button,input,select,textarea{font:inherit;color:inherit}
 button,select{background:var(--box);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer;white-space:nowrap}
 button:hover{border-color:#66727f}
@@ -2083,6 +2262,24 @@ aside{background:var(--side);border-right:1px solid var(--line);display:flex;fle
 #songs small{display:block;color:var(--soft)}
 #foot{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:12px}
 #xdj{font-size:13px;color:var(--soft)}
+#stagev{overflow:auto;padding:20px;display:grid;grid-template-columns:minmax(320px,1.15fr) minmax(300px,1fr);gap:24px;align-content:start}
+@media (max-width:1080px){#stagev{grid-template-columns:minmax(0,1fr)}}
+#stagev h1{font-size:22px;grid-column:1/-1}
+#stagev h2{font-size:15px;margin-bottom:8px}
+#stagev section+section{margin-top:22px}
+#stagev p{color:var(--soft)}
+#screen{position:relative;aspect-ratio:16/9;background:#000;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#screen iframe{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none}
+.flow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.seg{display:flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:6px 0 0 6px;margin-left:0}.seg button.last{border-radius:0 6px 6px 0}
+.seg button[aria-pressed=true]{background:#5a4a16;border-color:var(--hot);position:relative}
+#pos{width:100%;margin-top:10px;accent-color:var(--hot);padding:0}
+#ptime,#offset{font-variant-numeric:tabular-nums}
+.color{display:grid;grid-template-columns:120px 1fr;gap:8px 12px;align-items:center;margin-top:10px}
+.sw{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.sw button{width:30px;height:30px;padding:0;border-radius:50%;border:2px solid var(--line)}
+.sw button[aria-pressed=true]{border-color:var(--text);box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--text)}
+.sw input{width:44px;height:30px;padding:2px}
 #foot .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 main{display:flex;flex-direction:column;min-height:0;min-width:0}
 #empty{margin:auto;max-width:440px;text-align:center;color:var(--soft)}
@@ -2160,13 +2357,35 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <div id="foot">
     <button id="alive">Programm läuft</button>
     <p id="xdj">XDJ: suche Verbindung ...</p>
-    <button id="show" class="main">Anzeige für Beamer öffnen</button>
-    <div class="two"><button id="bgbtn">Hintergrund</button><button id="quit">Beenden</button></div>
+    <div class="two"><button id="tostage" class="main">Beamer</button><button id="quit">Beenden</button></div>
     <input type="file" id="bgfile" accept="image/jpeg,image/png" hidden>
   </div>
 </aside>
 <main>
   <div id="empty"><h1>DJ Karaoke Studio</h1><p>Wähle links einen Song aus oder zieh eine Audiodatei hinein.</p></div>
+  <div id="stagev" hidden>
+    <h1>Beamer</h1>
+    <div>
+      <div id="screen"></div>
+      <div class="flow"><button id="show" class="main">Beamer-Fenster öffnen</button><button id="full">Vollbild an/aus</button><button id="back">Zurück zum Editor</button></div>
+      <p id="sstatus" style="margin-top:12px" role="status"></p>
+    </div>
+    <div>
+      <section><h2>Was läuft?</h2>
+        <span class="seg" id="source" role="group" aria-label="Quelle"><button data-v="xdj">XDJ</button><button data-v="app" class="last">Dieser Computer</button></span>
+        <div id="pxdj"><div class="flow"><span>Player</span><span class="seg" id="deck" role="group" aria-label="Player"><button data-v="0">Automatisch</button><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button><button data-v="4" class="last">4</button></span></div>
+          <p style="margin-top:10px">Der Ton kommt vom XDJ. Für Karaoke lädst du dort das Instrumental, der Text wird trotzdem gefunden.</p></div>
+        <div id="papp"><p id="ptitle" style="margin-top:10px"></p>
+          <div class="flow"><button id="pplay" class="main">Abspielen</button><button id="pstop">Stopp</button><span id="ptime"></span></div>
+          <input type="range" id="pos" min="0" max="1" step="0.1" value="0" aria-label="Position">
+          <div class="flow"><span>Ton</span><span class="seg" id="ptrack" role="group" aria-label="Tonspur"><button data-v="musik">Instrumental</button><button data-v="original">Original</button><button data-v="gesang">Gesang</button><button data-v="chor">Chor</button></span></div></div>
+      </section>
+      <section><h2>Text-Zeitpunkt</h2><div class="flow"><button id="oback">Später</button><span id="offset"></span><button id="ofwd">Früher</button><button id="ozero">Zurücksetzen</button></div></section>
+      <section><h2>Farben</h2><div class="color"><span>Gesungen</span><div class="sw" id="csung"></div><span>Noch nicht gesungen</span><div class="sw" id="ctext"></div></div>
+        <div class="flow"><button id="creset">Standardfarben</button></div></section>
+      <section><h2>Hintergrund</h2><div class="flow"><button id="bgbtn">Bild wählen</button><button id="bgclear">Schwarz</button></div></section>
+    </div>
+  </div>
   <section id="editor" hidden>
     <div id="head">
       <label>Titel (wie in rekordbox)<input id="title"></label>
@@ -2185,7 +2404,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
       <select id="zoom" aria-label="Zoom"><option value="4">4 Sekunden</option><option value="8" selected>8 Sekunden</option><option value="16">16 Sekunden</option><option value="40">40 Sekunden</option></select>
       <span class="gap"></span>
       <button id="earlier" title="Markierte Zeile 0,05 s früher">Zeile früher</button><button id="later" title="Markierte Zeile 0,05 s später">Zeile später</button>
-      <button id="tap">Zeiten einklopfen</button><button id="realign">Zeiten neu berechnen</button><button id="compare">Mit Original vergleichen</button><button id="help">Hilfe</button>
+      <button id="tap">Zeiten einklopfen</button><button id="holdbtn" title="Verlängert Wörter, deren Ton gehalten wird">Lange Töne anpassen</button><button id="realign">Zeiten neu berechnen</button><button id="compare">Mit Original vergleichen</button><button id="help">Hilfe</button>
     </div>
     <div id="tapinfo" hidden>Drück die <b>Leertaste</b> genau dann, wenn das markierte Wort beginnt. <b>Esc</b> beendet und übernimmt die Zeiten.</div>
     <div id="todo" hidden><p id="todotext"></p><button id="nextcheck">Nächste prüfen</button><button id="addheard">Alle gehörten Stellen einfügen</button><button id="deloff">Nicht gesungene Zeilen löschen</button></div>
@@ -2228,6 +2447,8 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <dt>Zeit prüfen</dt><dd>Steht an Zeilen, die im Gesang nicht sicher wiedergefunden wurden. Kurz anhören und bei Bedarf einklopfen.</dd>
   <dt>Ohne Text</dt><dd>Gestrichelte Zeilen zeigen Gesang, zu dem kein Text da ist. „Einfügen“ legt dort eine Zeile an, die du ändern kannst.</dd>
   <dt>Durchgestrichen</dt><dd>Steht im Text, wird im Song aber nicht gesungen. Erscheint nicht auf dem Beamer.</dd>
+  <dt>Lange Töne</dt><dd>„Lange Töne anpassen“ verlängert Wörter bis zu der Stelle, an der der Ton wirklich endet.</dd>
+  <dt>Beamer</dt><dd>Song, Tonspur, Farben und Hintergrund stellst du unter „Beamer“ ein. Das Beamer-Fenster zeigt nur Text und Bild.</dd>
   <dt>Neu berechnen</dt><dd>Passt alle Zeiten automatisch an deinen korrigierten Text an. Zeiten von Hand gehen dabei verloren, „Rückgängig“ holt sie zurück.</dd>
 </dl><div class="end"><button class="main">Schließen</button></div></form></dialog>
 <script src="/shared.js"></script>
@@ -2274,7 +2495,7 @@ async function openSong(id, keepUndo) {
   const same = cur && cur.id === id;
   if (!same || !keepUndo) { undo = []; redo = []; }
   cur = structuredClone(s); sel = 0;
-  $("empty").hidden = true; $("editor").hidden = false; $("saved").textContent = "";
+  showView(); $("saved").textContent = "";
   if (!same) {
     audio.pause(); start = 0; peaks = []; if (!cur.tracks.includes(track)) track = "gesang";
     $("track").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.t === track)); setTrack(0);
@@ -2388,22 +2609,26 @@ const bounds = i => {
 // Stellen, an denen gesungen wird, aber keine Zeile steht
 function extras() {
   if (!peaks.length) return [];
-  const n = Math.ceil(cur.duration * 10), loud = new Uint8Array(n), max = 45;
-  for (let i = 0; i < n; i++) { let m = 0; for (let k = i * 10; k < i * 10 + 10; k++) m = Math.max(m, peaks[k] || 0); loud[i] = m > max; }
-  active.forEach(l => {
-    l.forEach((w, k) => {
-      const to = l[k + 1] && l[k + 1].s - w.e < 1 ? l[k + 1].s : w.e + 0.4;
-      for (let i = Math.max(0, Math.floor((w.s - 0.3) * 10)); i < Math.min(n, Math.ceil(to * 10)); i++) loud[i] = 0;
-    });
+  const B = 20, n = Math.ceil(cur.duration * B), loud = new Uint8Array(n), step = 100 / B, words = active.flat();
+  for (let i = 0; i < n; i++) { let m = 0; for (let k = i * step; k < (i + 1) * step; k++) m = Math.max(m, peaks[k] || 0); loud[i] = m; }
+  words.forEach((w, k) => {
+    // kurze Lücken zwischen zwei Wörtern und das Ausklingen zählen zum Wort
+    const next = words[k + 1], to = next && next.s - w.e < 0.45 ? next.s : w.e + 0.2;
+    for (let i = Math.max(0, Math.floor((w.s - 0.1) * B)); i < Math.min(n, Math.ceil(to * B)); i++) loud[i] = 0;
   });
-  const spans = []; let from = -1, last = -1;
+  const lonely = cur.heard.filter(w => !words.some(x => x.s - 0.1 < (w.s + w.e) / 2 && (w.s + w.e) / 2 < x.e + 0.1));
+  const spans = []; let from = -1, last = -1, top = 0;
   for (let i = 0; i <= n; i++) {
-    if (i < n && loud[i]) { if (from < 0) from = i; last = i; }
-    else if (from >= 0 && (i === n || i - last > 6)) { if (last - from >= 9) spans.push([from / 10, (last + 1) / 10]); from = -1; }
+    if (i < n && loud[i] > 45) { if (from < 0) { from = i; top = 0; } last = i; top = Math.max(top, loud[i]); }
+    else if (from >= 0 && (i === n || i - last > 0.5 * B)) {
+      const s = from / B, e = (last + 1) / B, said = lonely.some(w => (w.s + w.e) / 2 > s - 0.2 && (w.s + w.e) / 2 < e + 0.2);
+      if (e - s >= (said ? 0.25 : 0.5) && (said || top > 75)) spans.push([s, e]);
+      from = -1;
+    }
   }
   const out = [];
   for (const [s, e] of spans) {
-    const words = cur.heard.filter(w => (w.s + w.e) / 2 > s - 0.2 && (w.s + w.e) / 2 < e + 0.2);
+    const words = lonely.filter(w => (w.s + w.e) / 2 > s - 0.2 && (w.s + w.e) / 2 < e + 0.2);
     let part = [];
     const push = () => { if (part.length) out.push({s: part[0].s, e: part.at(-1).e, words: part}); part = []; };
     for (const w of words) {
@@ -2525,6 +2750,16 @@ $("nextcheck").onclick = () => {
   const order = [...cur.lines.keys()].filter(i => unsure(cur.lines[i])), i = order.find(i => i > sel) ?? order[0];
   select(i); rowOf(i).scrollIntoView({block: "center"}); audio.currentTime = Math.max(0, cur.lines[i][0].s - 0.5); audio.play();
 };
+$("holdbtn").onclick = async () => {
+  $("holdbtn").blur();
+  try {
+    const before = snap(), id = cur.id, d = await post("/hold", {id, lines: active});
+    if (!cur || cur.id !== id || snap() !== before) return;
+    if (!d.changed) return void await ask("Lange Töne anpassen", "Alle gehaltenen Töne passen schon.", "OK", false);
+    change(() => active.forEach((l, i) => l.forEach((w, k) => { w.e = d.lines[i][k].e; })));
+    await ask("Lange Töne anpassen", `${d.changed} ${d.changed === 1 ? "Wort wurde" : "Wörter wurden"} verlängert. „Rückgängig“ nimmt es zurück.`, "OK", false);
+  } catch (e) { oops(e); }
+};
 $("earlier").onclick = () => nudge(-0.05); $("later").onclick = () => nudge(0.05);
 
 // ---------- Zeitleiste ----------
@@ -2628,8 +2863,13 @@ function endTap() {
   commit(b);
 }
 addEventListener("keydown", e => {
-  if (document.querySelector("dialog[open]") || !cur) return;
+  if (document.querySelector("dialog[open]")) return;
   const field = ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName);
+  if (mode === "stage") {
+    if (e.code === "Space" && !field && e.target.tagName !== "BUTTON" && stage.source === "app") { e.preventDefault(); $("pplay").click(); }
+    return;
+  }
+  if (!cur) return;
   if (tap) { if (e.key === "Escape") { e.preventDefault(); endTap(); } else if (e.code === "Space") { e.preventDefault(); if (!e.repeat) doTap(); } return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
     if (field && e.target.closest("#lines") && e.target.value !== text(cur.lines[sel] || [])) return;
@@ -2641,6 +2881,7 @@ addEventListener("keydown", e => {
 });
 function frame() {
   requestAnimationFrame(frame);
+  if (mode === "stage") return stageFrame();
   if (!cur) return;
   const t = pending ? pending.t : audio.currentTime;
   if (!audio.paused && !drag) { if (t < start || t > start + span() * 0.75) start = clampStart(t - span() * 0.25); }
@@ -2817,7 +3058,7 @@ $("dcmp").onclose = async () => {
 const busy = () => !!cur && jobs.some(j => j.song === cur.id && ["wartet", "läuft"].includes(j.state));
 function lockUI() {
   const b = busy();
-  for (const id of ["realign", "compare", "del", "title", "artist", "earlier", "later"]) $(id).disabled = b || !!tap;
+  for (const id of ["realign", "compare", "holdbtn", "del", "title", "artist", "earlier", "later"]) $(id).disabled = b || !!tap;
   $("tap").disabled = b; $("undo").disabled = b || !!tap || !undo.length; $("redo").disabled = b || !!tap || !redo.length;
   $("lines").inert = b || !!tap;
 }
@@ -2860,7 +3101,7 @@ $("del").onclick = async () => {
   if (!await ask("Song löschen?", `„${cur.title}“ wird in den Ordner „_Papierkorb“ in deinem Karaoke-Ordner verschoben.`, "Löschen")) return;
   try {
     await flush(); audio.pause(); pending = null; audio.onerror = null; audio.removeAttribute("src"); audio.load(); await post("/delete", {id: cur.id}); cur = null;
-    $("editor").hidden = true; $("empty").hidden = false; await loadSongs();
+    showView(); await loadSongs();
   } catch (e) { oops(e); }
 };
 let misses = 0, gone = false;
@@ -2923,28 +3164,118 @@ async function pollJobs(once) {
   if (!once && $("jobs")) setTimeout(pollJobs, 700);
 }
 // ---------- XDJ, Anzeige, Beenden ----------
-async function pollXdj() {
-  if (!$("xdj")) return;
-  let s;
-  try {
-    const all = Object.values((await api("/state")).players || {}), p = all.filter(x => x.track);
-    s = p.length ? "XDJ verbunden: " + p.map(x => `Player ${x.number} ${x["is-playing"] ? "spielt" : "gestoppt"}${findSong(songs, x.track).song ? ", Text da" : ", kein Text"}`).join(" · ")
-      : all.length ? "XDJ verbunden, kein Track geladen" : "Beat Link Trigger läuft, kein XDJ gefunden";
-  } catch (e) { s = "XDJ nicht verbunden. In Beat Link Trigger: Network → OBS Overlay Web Server → Run"; }
-  if (!$("xdj")) return;
-  if (misses >= 3) s = "XDJ: unbekannt";
-  if ($("xdj").textContent !== s) $("xdj").textContent = s;
-  setTimeout(pollXdj, 2000);
+let mode = "edit", stage = {source: "xdj", deck: 0, look: {offset: 0, sung: "#ffc93c", text: "#ffffff"}};
+function showView() {
+  const s = mode === "stage";
+  $("stagev").hidden = !s; $("editor").hidden = s || !cur; $("empty").hidden = s || !!cur;
+  $("tostage").textContent = s ? "Editor" : "Beamer";
+  // Vorschau nur laden, solange sie zu sehen ist
+  if (s && !$("screen").firstChild) { const f = document.createElement("iframe"); f.src = "/anzeige?vorschau"; f.title = "Vorschau"; f.tabIndex = -1; $("screen").append(f); }
+  else if (!s) $("screen").replaceChildren();
+  if (s) { audio.pause(); drawStage(); }
 }
-$("show").onclick = () => NATIVE ? post("/display", {}).catch(oops) : window.open("/anzeige", "karaoke-anzeige", "width=1280,height=720");
-const bgDone = () => ask("Hintergrund gespeichert", "Das Bild erscheint gleich in der Anzeige.", "OK", false);
+const setMode = m => { if (tap) endTap(); mode = m; showView(); };
+$("tostage").onclick = () => { $("tostage").blur(); setMode(mode === "stage" ? "edit" : "stage"); };
+$("back").onclick = () => setMode("edit");
+$("show").onclick = () => NATIVE ? post("/display", {}).then(pollOnce).catch(oops) : window.open("/anzeige", "karaoke-anzeige", "width=1280,height=720");
+$("full").onclick = () => stage.open ? post("/fullscreen", {}).catch(oops) : ask("Vollbild", NATIVE ? "Öffne zuerst das Beamer-Fenster." : "Klick in das Beamer-Fenster und drück F.", "OK", false);
+
+// Song vom Computer abspielen: hier läuft der Ton, der Beamer bekommt nur die Position
+const out = new Audio(); let live = null, ptrack = "musik", ppending = null;
+const livePos = () => ppending ? ppending.t : out.currentTime;
+const tell = () => live && post("/stage", {source: "app", app: {song: live.id, pos: livePos(), rate: out.paused || ppending ? 0 : out.playbackRate}}).catch(() => {});
+function loadLive(t, play) {
+  const p = ppending = {t, play};
+  out.src = `/audio?id=${encodeURIComponent(live.id)}&spur=${ptrack}`;
+  out.onloadedmetadata = () => { if (ppending !== p) return; ppending = null; out.currentTime = p.t; p.play ? out.play().catch(oops) : tell(); };
+  out.onerror = () => { if (ppending !== p) return; ppending = null; oops(new Error("Diese Tonspur fehlt im Ordner des Songs.")); };
+}
+out.onplay = out.onpause = out.onseeked = () => { tell(); drawStage(); };
+setInterval(() => { if (live && !out.paused) tell(); }, 500);
+$("pplay").onclick = () => {
+  $("pplay").blur(); audio.pause();
+  if (live && (!cur || live.id === cur.id)) return out.paused ? out.play().catch(oops) : out.pause();
+  if (!cur) return ask("Kein Song gewählt", "Klick links auf den Song, der auf dem Beamer laufen soll.", "OK", false);
+  live = cur; if (!live.tracks.includes(ptrack)) ptrack = "original";
+  loadLive(0, true); drawStage();
+};
+$("pstop").onclick = () => { $("pstop").blur(); stopLive(); post("/stage", {app: null}).catch(oops); };
+function stopLive() { ppending = null; out.pause(); out.onerror = null; out.removeAttribute("src"); out.load(); live = null; drawStage(); }
+$("pos").oninput = () => { if (live) { out.currentTime = +$("pos").value; tell(); } };
+$("ptrack").onclick = e => {
+  const v = e.target.dataset?.v; if (!v || v === ptrack) return;
+  ptrack = v; if (live) loadLive(livePos(), ppending ? ppending.play : !out.paused); drawStage();
+};
+$("source").onclick = e => {
+  const v = e.target.dataset?.v; if (!v) return;
+  if (v === "xdj" && live) stopLive();
+  stage.source = v; post("/stage", {source: v, app: null}).catch(oops); drawStage();
+};
+$("deck").onclick = e => { const v = e.target.dataset?.v; if (v) { stage.deck = +v; post("/stage", {deck: +v}).catch(oops); drawStage(); } };
+function setLook(d) { Object.assign(stage.look, d); post("/stage", {look: d}).catch(oops); drawStage(); }
+const shift = d => setLook({offset: r2(Math.max(-5, Math.min(5, stage.look.offset + d)))});
+$("oback").onclick = () => shift(-0.05); $("ofwd").onclick = () => shift(0.05); $("ozero").onclick = () => setLook({offset: 0});
+$("creset").onclick = () => setLook({sung: "#ffc93c", text: "#ffffff"});
+const COLORS = [["#ffc93c", "Gelb"], ["#ffffff", "Weiß"], ["#ff5a4f", "Rot"], ["#ff8a2b", "Orange"], ["#5fd97a", "Grün"], ["#4fc3ff", "Hellblau"], ["#ff7ac8", "Rosa"], ["#b69bff", "Violett"]];
+for (const [id, k, label] of [["csung", "sung", "Gesungen"], ["ctext", "text", "Noch nicht gesungen"]]) {
+  COLORS.forEach(([c, n]) => { const b = document.createElement("button"); b.style.background = c; b.dataset.c = c; b.title = n; b.setAttribute("aria-label", `${label}: ${n}`); b.onclick = () => setLook({[k]: c}); $(id).append(b); });
+  const i = document.createElement("input"); i.type = "color"; i.title = "Eigene Farbe"; i.setAttribute("aria-label", label + ": eigene Farbe"); i.oninput = () => setLook({[k]: i.value}); $(id).append(i);
+}
+const press = (id, v) => $(id).querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.v === String(v)));
+function drawStage() {
+  press("source", stage.source); press("deck", stage.deck); press("ptrack", ptrack);
+  $("pxdj").hidden = stage.source !== "xdj"; $("papp").hidden = stage.source !== "app"; $("full").hidden = !NATIVE;
+  $("show").textContent = stage.open ? "Beamer-Fenster zeigen" : "Beamer-Fenster öffnen";
+  const o = stage.look.offset; $("offset").textContent = o ? `${Math.abs(o).toFixed(2).replace(".", ",")} s ${o > 0 ? "früher" : "später"}` : "kein Versatz";
+  for (const [id, k] of [["csung", "sung"], ["ctext", "text"]]) {
+    $(id).querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.c === stage.look[k]));
+    const i = $(id).querySelector("input"); if (document.activeElement !== i) i.value = stage.look[k];
+  }
+  $("bgclear").disabled = !stage.background;
+  const s = live || cur, other = live && cur && live.id !== cur.id;
+  $("ptitle").textContent = (live ? "Läuft: " + live.title : cur ? "Ausgewählt: " + cur.title : "Wähle links einen Song aus.") + (other ? ` · als Nächstes: ${cur.title}` : "");
+  $("pplay").textContent = other ? "Nächsten abspielen" : live && !out.paused ? "Pause" : "Abspielen";
+  $("pstop").disabled = $("pos").disabled = !live; $("pos").max = s ? s.duration : 1;
+  const bs = [...$("ptrack").children]; bs.forEach(b => { b.hidden = !!s && !s.tracks.includes(b.dataset.v); b.classList.remove("last"); }); bs.filter(b => !b.hidden).at(-1).classList.add("last");
+}
+function stageFrame() {
+  const t = live ? livePos() : 0, d = live || cur;
+  const s = d ? `${fmt(t)} / ${fmt(d.duration)}` : ""; if ($("ptime").textContent !== s) $("ptime").textContent = s;
+  if (document.activeElement !== $("pos") || !$("pos").matches(":active")) $("pos").value = t;
+}
+function xdjStatus() {
+  if (!stage.xdj) return ["XDJ nicht verbunden", "XDJ nicht verbunden. Starte Beat Link Trigger und setz unter Network → OBS Overlay Web Server das Häkchen bei Run."];
+  const all = Object.values(stage.xdj.players || {}), p = pickPlayer(stage.xdj, stage.deck);
+  if (!all.length) return ["Beat Link Trigger läuft, kein XDJ gefunden"];
+  if (!p || !p.track) return [stage.deck ? `XDJ: Player ${stage.deck} ohne Track` : "XDJ verbunden, kein Track geladen"];
+  const m = findSong(songs, p.track), tp = p["time-played"];
+  const txt = !tp ? "keine Zeitangabe vom Player" : m.song ? "Text gefunden" : m.wrongLength ? "Text nur für eine Fassung mit anderer Länge" : "kein Text vorhanden";
+  return [`XDJ: Player ${p.number} ${p["is-playing"] ? "spielt" : "gestoppt"}, ${m.song && tp ? "Text da" : "kein Text"}`, `Player ${p.number}: ${p.track.title}${tp ? " · " + fmt(tp["raw-milliseconds"] / 1000).split(".")[0] : ""} · ${txt}`];
+}
+async function pollOnce() {
+  let a, b;
+  try {
+    const n = await api("/stage?alles=1"); if (!$("xdj")) return;
+    if (document.activeElement?.type === "color") n.look = stage.look;
+    stage = n; [a, b] = xdjStatus();
+  } catch (e) { a = "XDJ: unbekannt"; }
+  if (!$("xdj")) return;
+  if ($("xdj").textContent !== a) $("xdj").textContent = a;
+  if (mode === "stage") {
+    const s = (stage.source === "xdj" ? b || a : live ? "" : "Wähle links einen Song und klick auf „Abspielen“.") + (stage.open || !NATIVE ? "" : " Das Beamer-Fenster ist geschlossen.");
+    if ($("sstatus").textContent !== s) $("sstatus").textContent = s;
+    drawStage();
+  }
+}
+async function pollXdj() { await pollOnce(); if ($("xdj")) setTimeout(pollXdj, 1000); }
+$("bgclear").onclick = () => post("/background-clear", {}).then(pollOnce).catch(oops);
 $("bgbtn").onclick = async () => {
   if (!NATIVE) return $("bgfile").click();
-  try { if ((await post("/pick", {kind: "bild"})).length) bgDone(); } catch (e) { oops(e); }
+  try { await post("/pick", {kind: "bild"}); await pollOnce(); } catch (e) { oops(e); }
 };
 $("bgfile").onchange = async () => {
   const f = $("bgfile").files[0]; $("bgfile").value = ""; if (!f) return;
-  try { await api("/background?name=" + encodeURIComponent(f.name), {method: "PUT", body: f}); bgDone(); } catch (e) { oops(e); }
+  try { await api("/background?name=" + encodeURIComponent(f.name), {method: "PUT", body: f}); await pollOnce(); } catch (e) { oops(e); }
 };
 $("help").onclick = () => $("dhelp").showModal();
 async function closeApp() {
@@ -2970,114 +3301,68 @@ DISPLAY = r"""<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>Karaoke</title>
 <style>
 *{box-sizing:border-box;margin:0}
-html,body{height:100%;overflow:hidden;background:#0b0d10;color:#fff;
-  font-family:"Avenir Next","Helvetica Neue",Arial,sans-serif}
+:root{--sung:#ffc93c;--text:#ffffff}
+html,body{height:100%;overflow:hidden;background:#000;color:var(--text);
+  font-family:"Avenir Next","Segoe UI","Helvetica Neue",Arial,sans-serif}
 #bg{position:fixed;inset:0;background:center/cover no-repeat}
 #bg.on::after{content:"";position:absolute;inset:0;background:#000;opacity:0;transition:opacity .5s}
 #bg.dim::after{opacity:.6}
 #stage{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;
   align-items:center;text-align:center;gap:5vh;padding:4vh 5vw}
 #dots{height:3vh;display:flex;gap:1.6vw}
-#dots i{width:3vh;height:3vh;border-radius:50%;background:#ffc93c}
+#dots i{width:3vh;height:3vh;border-radius:50%;background:var(--sung)}
 .line{font-weight:700;line-height:1.25;text-shadow:0 .03em .15em rgba(0,0,0,.8)}
 #now{font-size:min(7.2vw,13vh);min-height:1.25em}
-#next{font-size:min(4.2vw,7.5vh);min-height:1.25em;color:#b9c0ca}
+#next{font-size:min(4.2vw,7.5vh);min-height:1.25em;opacity:.7}
 .w{position:relative;display:inline-block;white-space:pre}
-.w b{position:absolute;left:0;top:0;color:#ffc93c;font-weight:inherit;white-space:pre;
+.w b{position:absolute;left:0;top:0;color:var(--sung);font-weight:inherit;white-space:pre;
   clip-path:inset(-20% 100% -20% 0)}
-#panel{position:fixed;left:16px;bottom:16px;max-width:min(560px,calc(100vw - 32px));
-  background:#171b21;border:1px solid #39414c;border-radius:8px;padding:14px 16px;
-  font-size:15px;line-height:1.5}
-#panel[hidden]{display:none}
-#panel p+p{margin-top:6px}
-#panel .keys{color:#b9c0ca;font-size:14px}
-#test{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
-#test select,#test button{font:inherit;color:#fff;background:#262d36;border:1px solid #4a5461;
-  border-radius:6px;padding:6px 10px;max-width:100%}
-#toast{position:fixed;top:16px;right:16px;background:#171b21;border-radius:8px;padding:8px 14px;
-  font-size:18px;opacity:0;transition:opacity .3s}
-#toast.on{opacity:1}
 body.full{cursor:none}
-audio{width:100%;margin-top:10px}
 </style></head><body>
 <div id="bg"></div>
 <div id="stage"><div id="dots"></div><div id="now" class="line"></div><div id="next" class="line"></div></div>
-<div id="panel">
-  <p id="status">Verbinde ...</p>
-  <p class="keys">F Vollbild · I dieses Feld · ← → Text später/früher · A automatisch · 1–4 fester Player</p>
-  <div id="test"><select id="song" aria-label="Song zum Testen"></select>
-    <button id="tplay">Ohne XDJ testen</button><button id="tstop" hidden>Test beenden</button></div>
-  <audio id="audio" controls hidden></audio>
-</div>
-<div id="toast"></div>
 <script src="/shared.js"></script>
 <script>
-const $ = id => document.getElementById(id);
-let songs = [], offset = 0, deck = 0, testing = null;
-let cur = null, clock = {pos: 0, at: 0, rate: 0};
+// Zeigt nur Text und Hintergrund. Gesteuert wird alles im Hauptfenster.
+const $ = id => document.getElementById(id), PREVIEW = location.search === "?vorschau";
+let songs = [], look = {offset: 0}, cur = null, clock = {pos: 0, at: 0, rate: 0};
 let shownNow = null, shownNext = null, wordEls = [];
 
-// ---------- Zuordnung ----------
-function pickPlayer(state) {
-  const all = Object.values(state.players || {});
-  if (deck) return all.find(p => p.number === deck);
-  const loaded = all.filter(p => p.track);
-  return loaded.find(p => p["is-playing"] && p["is-tempo-master"]) ||
-         loaded.find(p => p["is-playing"]) ||
-         loaded.find(p => p["is-tempo-master"]) || loaded[0];
-}
-
-// ---------- Uhr ----------
-const position = () => testing ? $("audio").currentTime
-  : clock.pos + (performance.now() - clock.at) / 1000 * clock.rate;
+const position = () => clock.pos + (performance.now() - clock.at) / 1000 * clock.rate;
 function sync(pos, rate, at) {
   const now = performance.now();
   const measured = pos + (now - at) / 1000 * rate;
   const err = measured - position();
   // kleine Abweichungen sanft ausgleichen, Sprünge sofort übernehmen
-  const p = (rate === 0 || clock.rate === 0 || Math.abs(err) > 0.25)
-    ? measured : position() + err * 0.2;
+  const p = (rate === 0 || clock.rate === 0 || Math.abs(err) > 0.25) ? measured : position() + err * 0.2;
   clock = {pos: p, at: now, rate};
 }
+const freeze = () => { clock = {pos: position(), at: performance.now(), rate: 0}; };
 async function poll() {
-  if (!testing) {
-    try {
-      const t0 = performance.now();
-      const r = await fetch("/state", {cache: "no-store"});
-      const t1 = performance.now();
-      if (!r.ok) throw 0;
-      const state = await r.json();
-      if (!testing) apply(state, (t0 + t1) / 2);
-    } catch (e) {
-      if (!testing) {
-        clock = {pos: position(), at: performance.now(), rate: 0};
-        status("Keine Verbindung zu Beat Link Trigger. Läuft dort der „OBS Overlay Web Server“ (Häkchen bei Run)?");
-      }
-    }
-  }
+  try {
+    const t0 = performance.now();
+    const r = await fetch("/stage", {cache: "no-store"});
+    if (!r.ok) throw 0;
+    const s = await r.json(), at = (t0 + performance.now()) / 2;
+    look = s.look;
+    document.documentElement.style.setProperty("--sung", look.sung);
+    document.documentElement.style.setProperty("--text", look.text);
+    const url = s.background ? `url("/background?v=${s.background}")` : "";
+    if ($("bg").dataset.v !== url) { $("bg").style.backgroundImage = url; $("bg").dataset.v = url; $("bg").classList.toggle("on", !!url); }
+    if (s.source === "app") {
+      cur = s.app && songs.find(x => x.id === s.app.song) || null;
+      if (s.app) sync(s.app.pos, s.app.rate, at);
+    } else if (s.xdj) {
+      const p = pickPlayer(s.xdj, s.deck), tp = p && p["time-played"];
+      cur = p && p.track && tp && findSong(songs, p.track).song || null;
+      if (tp) sync(tp["raw-milliseconds"] / 1000, playerRate(p), at);
+    } else freeze();
+  } catch (e) { freeze(); }
   setTimeout(poll, 100);
 }
-function apply(state, at) {
-  const p = pickPlayer(state);
-  if (!p || !p.track) { cur = null; status(deck ? `Player ${deck}: kein Track geladen` : "Verbunden, aber kein Track geladen."); return; }
-  const m = findSong(songs, p.track);
-  cur = m.song || null;
-  const tp = p["time-played"];
-  const rate = p["is-playing"] ? (p["pitch-multiplier"] || 1) * (p["is-playing-backwards"] ? -1 : 1) : 0;
-  if (tp) sync(tp["raw-milliseconds"] / 1000, rate, at);
-  const s = Math.max(0, position());
-  const time = tp ? `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}` : "keine Zeitangabe vom Player";
-  const txt = !cur ? (m.wrongLength ? "Text vorhanden, aber für eine Fassung mit anderer Länge" : "kein Text im Karaoke-Ordner")
-    : "Text gefunden";
-  if (!tp) cur = null;
-  status(`Player ${p.number}: ${p.track.title} · ${time} · ${txt}`);
-}
-function status(s) { if ($("status").textContent !== s) $("status").textContent = s; }
-
-// ---------- Text ----------
 function frame() {
   const lines = cur ? cur.lines : [];
-  const t = position() + offset;
+  const t = position() + look.offset;
   const v = lines.length ? view(lines, t) : {now: -1, next: -1};
   const a = v.now >= 0 ? lines[v.now] : null, b = v.next >= 0 ? lines[v.next] : null;
   if (a !== shownNow) { wordEls = buildLine($("now"), a, true); shownNow = a; }
@@ -3089,79 +3374,35 @@ function frame() {
   $("bg").classList.toggle("dim", !!a);
   requestAnimationFrame(frame);
 }
-
-// ---------- Bedienung ----------
-let toastTimer;
-function toast(s) {
-  $("toast").textContent = s; $("toast").classList.add("on");
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("on"), 1200);
-}
-const save = () => fetch("/offset", {method: "POST", body: JSON.stringify(offset)}).catch(() => {});
-addEventListener("keydown", e => {
-  if (e.metaKey || e.ctrlKey || e.altKey || ["SELECT", "AUDIO"].includes(e.target.tagName)) return;
+const send = d => fetch("/stage", {method: "POST", body: JSON.stringify(d)}).catch(() => {});
+if (!PREVIEW) addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (/^[fia1-4]$/.test(k)) e.preventDefault();
+  if (/^[fa1-4]$|^arrow/.test(k)) e.preventDefault();
   if (NATIVE && (k === "f" || (k === "escape" && document.body.classList.contains("full")))) { e.preventDefault(); fetch("/fullscreen", {method: "POST", body: "{}"}); }
   else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
-  else if (k === "i") $("panel").hidden = !$("panel").hidden;
-  else if (k === "arrowright" || k === "arrowleft") {
-    e.preventDefault();
-    offset = Math.round((offset + (k === "arrowright" ? 0.05 : -0.05)) * 100) / 100;
-    toast("Text " + (offset === 0 ? "ohne Versatz" : `${Math.abs(offset).toFixed(2).replace(".", ",")} s ${offset > 0 ? "früher" : "später"}`));
-    save();
-  }
-  else if (k === "a") { deck = 0; toast("Player automatisch"); }
-  else if (/^[1-4]$/.test(k)) { deck = +k; toast("Player " + k); }
+  else if (k === "arrowright" || k === "arrowleft") { look.offset = Math.round((look.offset + (k === "arrowright" ? 0.05 : -0.05)) * 100) / 100; send({look: {offset: look.offset}}); }
+  else if (k === "a") send({deck: 0});
+  else if (/^[1-4]$/.test(k)) send({deck: +k});
 });
 let lock;
-if (NATIVE) {
+if (NATIVE && !PREVIEW) {
   // auch der grüne Knopf des Fensters schaltet auf Vollbild
-  const check = () => {
-    const on = innerHeight >= screen.height - 40 && innerWidth >= screen.width - 2;
-    if (on !== document.body.classList.contains("full")) { document.body.classList.toggle("full", on); $("panel").hidden = on; }
-  };
+  const check = () => document.body.classList.toggle("full", innerHeight >= screen.height - 40 && innerWidth >= screen.width - 2);
   addEventListener("resize", check); setInterval(check, 1000);
 }
 document.addEventListener("fullscreenchange", async () => {
   const on = !!document.fullscreenElement;
   document.body.classList.toggle("full", on);
-  $("panel").hidden = on;
   try { if (on) lock = await navigator.wakeLock.request("screen"); else if (lock) await lock.release(); } catch (e) {}
 });
-$("tplay").onclick = () => {
-  const s = songs.find(x => x.id === $("song").value);
-  if (!s) return;
-  testing = s; cur = s;
-  $("audio").src = "/audio?id=" + encodeURIComponent(s.id);
-  $("audio").hidden = false; $("tstop").hidden = false;
-  $("audio").play(); status("Test: " + s.title);
-  $("tplay").blur();
-};
-$("tstop").onclick = () => {
-  $("audio").pause(); $("audio").hidden = true; $("tstop").hidden = true;
-  testing = null; cur = null; clock = {pos: 0, at: performance.now(), rate: 0};
-  $("tstop").blur();
-};
 async function loadSongs() {
   try {
-    const d = await (await fetch("/songs", {cache: "no-store"})).json();
-    const seen = JSON.stringify(d.songs);
-    if (seen !== loadSongs.seen) {
-      loadSongs.seen = seen;
-      const old = $("song").value;
-      songs = d.songs.map(s => ({...s, lines: s.lines.filter(l => l[0].m !== "x")}));
-      $("song").textContent = "";
-      songs.forEach(s => $("song").append(new Option((s.artist ? s.artist + " – " : "") + s.title, s.id)));
-      if (songs.some(s => s.id === old)) $("song").value = old;
-      if (testing) { testing = songs.find(s => s.id === testing.id) || testing; cur = testing; }
-    }
-    $("bg").classList.toggle("on", !!d.background);
-    const url = d.background ? `url("/background?v=${d.background}")` : "";
-    if ($("bg").dataset.v !== url) { $("bg").style.backgroundImage = url; $("bg").dataset.v = url; }
-    return d;
+    const d = await (await fetch("/songs", {cache: "no-store"})).json(), seen = JSON.stringify(d.songs);
+    if (seen !== loadSongs.seen) { loadSongs.seen = seen; songs = d.songs.map(s => ({...s, lines: s.lines.filter(l => l[0].m !== "x")})); }
   } catch (e) {}
 }
-loadSongs().then(d => { if (d) offset = d.offset; poll(); frame(); });
+loadSongs().then(() => { poll(); frame(); });
 setInterval(loadSongs, 2000);
 </script></body></html>"""
 

@@ -14,23 +14,28 @@ Karaoke for DJs: DJ Karaoke Studio transcribes your songs with a timestamp for e
 
 ![Editor with timeline, audio tracks and hints for missing lyrics](bilder/editor.png)
 
+![Projector controls in the main window](bilder/beamer.png)
+
 - Separates vocals from music, optionally also lead voice from choir, and saves every track as a file
 - Transcribes the lyrics, or aligns lyrics you already have to the vocals
 - Editor for words and timing, with a timeline and tap-to-time
 - Comparison with the original lyrics, including for remixes: shows missing lines and lines that are not sung
 - Two modes, "Schnell" (fast) and "Genau" (accurate), the latter with sound-level word starts
-- Projector display with word-by-word highlighting and your own background image
+- Projector display with word-by-word highlighting, your own colors and background image
+- Karaoke without a DJ player too: the computer plays the instrumental
 - For Mac and Windows, runs entirely on your computer, and offline once set up
 
 The app's interface is in German. This guide gives the German labels with their meaning.
 
-## New in version 3.0
+## New in version 3.1
 
-- Installers and uninstallers for Mac and Windows
-- Accurate mode "Genau": larger speech model, cleaner separation, sound-level timing
-- Lead voice and choir as separate audio tracks
-- Hints for singing without lyrics; lines that are not sung no longer appear on the projector
-- Remaining time for long calculations
+- New **Beamer** (projector) area in the main window: preview, source, audio track, colors, background. The projector window now shows only lyrics and picture
+- Karaoke straight from the computer with the instrumental, even without an XDJ
+- Held notes stay highlighted for as long as they are sung
+- Finds more passages without lyrics and lines sung only by the choir
+- The exported instrumental is matched to the right lyrics on the XDJ
+
+**Version 3.0:** installers for Mac and Windows, accurate mode "Genau", lead voice and choir as separate tracks.
 
 ## Requirements
 
@@ -86,6 +91,7 @@ You will be asked whether to keep your songs.
 | Split a line | Enter |
 | Join lines | Backspace at the start of a line |
 | Change timing | drag a word on the timeline, or drag its edge to change its length |
+| Extend held notes (**Lange Töne anpassen**) | lengthens words whose note is held |
 | Tap the timing (**Zeiten einklopfen**) | press Space on every word, Esc to finish |
 | Recalculate timing (**Zeiten neu berechnen**) | realigns all words to your corrected text |
 | Switch the audio track | click **Original**, **Gesang** (vocals) or **Instrumental**, or press O, G, I (H and C for lead voice and choir) |
@@ -107,7 +113,11 @@ The title in DJ Karaoke Studio must match the title in rekordbox. A tempo number
 2. Connect the player and the computer with a network cable, or through a switch if you use several players.
 3. **Quit rekordbox**, because the two programs interfere with each other.
 4. Start Beat Link Trigger and choose **Network → OBS Overlay Web Server**. Leave the port at 17081 and tick **Run**.
-5. In DJ Karaoke Studio, click **Anzeige für Beamer öffnen** (open projector display), drag the window to the projector and press **F**.
+5. In DJ Karaoke Studio, click **Beamer** (projector) and then **Beamer-Fenster öffnen** (open projector window). Drag the window to the projector and click **Vollbild an/aus** (full screen on/off).
+
+For karaoke, load the instrumental on the player: **Ordner öffnen** shows the file `… (Instrumental).wav`, which you import into rekordbox. Without a player, choose the source **Dieser Computer** (this computer) under **Beamer**.
+
+These keys also work in the projector window:
 
 | Key | Function |
 |---|---|
@@ -115,7 +125,6 @@ The title in DJ Karaoke Studio must match the title in rekordbox. A tempo number
 | → / ← | lyrics earlier / later (0.05 s) |
 | 1–4 | follow a fixed player |
 | A | choose the player automatically |
-| I | show or hide the status panel |
 
 ## Update
 

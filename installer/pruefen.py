@@ -81,21 +81,25 @@ def main():
         begin = time.time()
         token = call("/upload?name=" + urllib.parse.quote(song.name), song.read_bytes(), "PUT")["token"]
         call("/import", {"token": token, "text": "\n".join(TEXT), "language": "en", **mode})
-        last = ""
+        before, last, job = {s["id"] for s in call("/songs")["songs"]}, "", {}
         while True:
-            job = call("/jobs")[-1]
-            if job["message"] != last:
-                last = job["message"]
+            jobs = call("/jobs")
+            fresh = [s for s in call("/songs")["songs"] if s["id"] not in before]
+            job = jobs[-1] if jobs else job
+            if job.get("message") != last:
+                last = job.get("message")
                 print(f"  {time.time() - begin:5.0f} s  {last}", flush=True)
-            if job["state"] in ("fertig", "fehler"):
+            if job.get("state") == "fehler":
+                break
+            # die Programmseite nimmt fertige Songs selbst aus der Liste
+            if fresh and (not jobs or job["state"] == "fertig"):
                 break
             time.sleep(1)
-        call("/job-remove", {"id": job["id"]})
-        if job["state"] == "fehler":
+        if job.get("state") == "fehler":
             print(call("/status")["log"])
             failed.append(f"{name}: {job['message']}")
             continue
-        got = next(s for s in call("/songs")["songs"] if s["id"] == job["song"])
+        got = fresh[0]
         print(name, "Spuren:", got["tracks"])
         for want, line in zip([a for _, a in (SAID[1], SAID[2], SAID[3], SAID[5])] + [None], got["lines"]):
             mark, off = line[0].get("m"), line[0]["s"] - (want or 0)
