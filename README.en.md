@@ -128,7 +128,7 @@ These keys also work in the projector window:
 
 ## Update
 
-Click the status dot at the bottom left, then **Nach Updates suchen** (check for updates). Your songs and lyrics are kept. You can also install the new version over the old one.
+If there is a new version, a yellow button **Version … installieren** (install) appears at the bottom left. Otherwise it says **Nach Updates suchen** (check for updates). Your songs and lyrics are kept. You can also install the new version over the old one.
 
 ## Troubleshooting
 

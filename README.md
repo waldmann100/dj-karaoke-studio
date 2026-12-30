@@ -125,7 +125,7 @@ Im Beamer-Fenster selbst gehen auch diese Tasten:
 
 ## Aktualisieren
 
-Klick unten links auf den Statuspunkt und dann auf **Nach Updates suchen**. Songs und Texte bleiben erhalten. Oder installiere die neue Version einfach darüber.
+Gibt es eine neue Version, erscheint unten links ein gelber Knopf **Version … installieren**. Sonst steht dort **Nach Updates suchen**. Songs und Texte bleiben erhalten. Oder installiere die neue Version einfach darüber.
 
 ## Wenn etwas nicht klappt
 

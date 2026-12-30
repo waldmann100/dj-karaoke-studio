@@ -2355,7 +2355,8 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
   <input id="search" type="search" placeholder="Song suchen" aria-label="Song suchen">
   <ul id="songs"></ul>
   <div id="foot">
-    <button id="alive">Programm läuft</button>
+    <button id="update" hidden>Nach Updates suchen</button>
+    <button id="alive" title="Status und Protokoll">Programm läuft</button>
     <p id="xdj">XDJ: suche Verbindung ...</p>
     <div class="two"><button id="tostage" class="main">Beamer</button><button id="quit">Beenden</button></div>
     <input type="file" id="bgfile" accept="image/jpeg,image/png" hidden>
@@ -2426,7 +2427,7 @@ dialog dt{font-weight:600}dialog dd{margin:0;color:var(--soft)}
     <div id="cright" aria-live="polite"></div></div>
   <div class="end"><p id="cinfo"></p><button id="creplace">Ganzen Text ersetzen</button><button id="call">Alle Vorschläge übernehmen</button><button id="cclose" class="main">Schließen</button></div></dialog>
 <dialog id="dstat"><h2>Status</h2><dl id="slist"></dl><pre id="log" tabindex="0" aria-label="Protokoll"></pre>
-  <div class="end"><button id="update" hidden>Nach Updates suchen</button><button id="scopy">Bericht kopieren</button><button id="sclose" class="main">Schließen</button></div></dialog>
+  <div class="end"><button id="scopy">Bericht kopieren</button><button id="sclose" class="main">Schließen</button></div></dialog>
 <dialog id="dask"><form method="dialog"><h2 id="askh"></h2><p id="askp"></p><div class="end"><button value="no">Abbrechen</button><button value="yes" class="main" id="asky"></button></div></form></dialog>
 <dialog id="dre"><form method="dialog"><h2>Zeiten neu berechnen</h2>
   <p>Alle Zeiten werden automatisch an deinen Text angepasst. Von Hand gesetzte Zeiten werden ersetzt, „Rückgängig“ holt sie zurück.</p>
@@ -3120,7 +3121,6 @@ $("alive").onclick = async () => {
   try {
     const d = await api("/status", {signal: AbortSignal.timeout(5000)});
     rows.push(["Programm", `läuft seit ${Math.floor(d.uptime / 3600)} Std. ${Math.floor(d.uptime / 60) % 60} Min.`], ["Version", d.version], ["Songs", `${d.songs} in ${d.folder}`], ["Freier Speicher", `${d.free} GB`]);
-    $("update").hidden = !d.updates;
     $("log").textContent = d.log || "Keine Fehler oder Meldungen.";
   } catch (e) { rows.push(["Programm", "antwortet nicht. Bitte neu starten."]); $("log").textContent = "Protokoll: DJ Karaoke Studio/Programm/protokoll.txt"; }
   rows.push(["Verarbeitung", jobs.filter(j => ["wartet", "läuft"].includes(j.state)).map(j => `${j.name}: ${j.message}`).join("; ") || "nichts zu tun"], ["XDJ", $("xdj").textContent]);
@@ -3129,16 +3129,25 @@ $("alive").onclick = async () => {
   if (!$("dstat").open) $("dstat").showModal();
 };
 $("scopy").onclick = async () => { try { NATIVE ? await post("/clipboard", {text: report}) : await navigator.clipboard.writeText(report); $("scopy").textContent = "Kopiert"; } catch (e) { $("scopy").textContent = "Kopieren nicht möglich"; } setTimeout(() => { $("scopy").textContent = "Bericht kopieren"; }, 1500); };
+let latest = null;
+function showUpdate() {
+  $("update").textContent = latest ? `Version ${latest} installieren` : "Nach Updates suchen"; $("update").classList.toggle("main", !!latest);
+}
 $("update").onclick = async () => {
   const b = $("update"); b.disabled = true; b.textContent = "Suche ...";
   try {
-    const u = await post("/update-check", {});
+    const u = await post("/update-check", {}); latest = u.newer ? u.latest : null;
     if (!u.newer) return void await ask("Alles aktuell", `Du hast Version ${u.current}, das ist die neueste.`, "OK", false);
     if (jobs.some(j => ["wartet", "läuft"].includes(j.state))) return void await ask(`Version ${u.latest} ist da`, "Es wird noch ein Song verarbeitet. Bitte aktualisiere danach.", "OK", false);
     if (!await ask(`Version ${u.latest} installieren?`, `Du hast Version ${u.current}. DJ Karaoke Studio startet danach neu. Songs und Texte bleiben erhalten.`, "Installieren")) return;
     b.textContent = "Installiere ..."; await flush(); await post("/update", {}); gone = true;
-  } catch (e) { await oops(e); } finally { b.disabled = false; b.textContent = "Nach Updates suchen"; }
+  } catch (e) { await oops(e); } finally { b.disabled = false; showUpdate(); }
 };
+// beim Start leise nachsehen; ohne Internet bleibt es beim Knopf
+api("/status").then(async d => {
+  $("update").hidden = !d.updates; if (!d.updates) return;
+  const u = await post("/update-check", {}); if (u.newer) { latest = u.latest; showUpdate(); }
+}).catch(() => {});
 $("sclose").onclick = () => $("dstat").close();
 async function pollJobs(once) {
   try {
